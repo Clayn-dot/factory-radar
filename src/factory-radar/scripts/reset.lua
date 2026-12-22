@@ -67,6 +67,7 @@ function M.reset(sec, who)
   for _, k in ipairs(keys) do d[k] = nil end
   d._ready = nil
   if sec == "quality" then d.qual_base = quality_baseline() end
+  d.cache = nil
   C.D()
   -- research: what was reached counts as "before the reset" (milestones do not repeat)
   if sec == "research" then
@@ -81,7 +82,7 @@ function M.undo(sec, who)
   if not u then return end
   local d = C.D()
   for _, k in ipairs(M.SECTIONS[sec]) do d[k] = u.data[k] end
-  d._ready = nil
+  d._ready, d.cache = nil, nil
   U()[sec] = nil
   C.D()
   C.broadcast({"tr-msg.undo", who and who.name or "?", {"tr-gui.sec-" .. sec}}, {0.8, 0.8, 0.8})

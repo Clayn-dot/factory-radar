@@ -169,15 +169,9 @@ end
 -- warm-up: the link graph is computed in advance (prototypes only)
 function M.warm() graph() end
 
-local path_cache = {}
 local raw_path
 function M.path(a, b)
-  local key = a .. ">" .. b
-  local hit = path_cache[key]
-  if hit and game.tick >= hit.tick and game.tick - hit.tick < 3600 then return hit.path end
-  local path = raw_path(a, b)
-  path_cache[key] = {tick = game.tick, path = path}
-  return path
+  return C.cached("path", a .. ">" .. b, 3600, function() return raw_path(a, b) end)
 end
 
 function raw_path(a, b)
@@ -236,7 +230,7 @@ function M.cargo_category(name)
   if not it then return "other" end
   local sub = it.subgroup and it.subgroup.name or ""
   local group = it.group and it.group.name or ""
-  if P.is_science(name) then return "science" end     -- what labs accept
+  if P.is_own(name) then return "science" end
   if it.type == "module" then return "modules" end
   -- a capsule is not always a weapon (some are food): only the combat group counts as ammo
   if it.type == "ammo" or it.type == "gun" or it.type == "armor" or (it.type == "capsule" and group == "combat") then return "ammo" end
@@ -385,8 +379,12 @@ end
 -- when the target changed after the old one was reached; kept as one of the last three
 function M.track()
   local now = game.tick
+  local stats = S().plat
   for _, pl in pairs(game.forces.player.platforms) do
-    if pl.valid and (pl.space_connection or pl.space_location) then
+    local known = pl.valid and stats[pl.index] or nil
+    if pl.valid and not pl.space_connection and not (known and known.fl) then
+      if known then known.dir = nil end       -- parked with no open flight: nothing to record
+    elseif pl.valid and (pl.space_connection or pl.space_location) then
       local r = M.row(pl)
       local st = r.st
       local fl = st.fl

@@ -45,37 +45,36 @@ local function acc_totals(pe, short_ids)
       for _, a in ipairs(pe.acc) do
         if a.valid then
           stored = stored + a.energy; cap = cap + a.electric_buffer_size; acc_n = acc_n + 1
-          if short_ids then
-            local oka, aid = pcall(function() return a.electric_network_id end)
-            if oka and short_ids[aid] then acc_short = acc_short + 1 end
-          end
+          local id = short_ids and a.electric_network_id
+          if id and short_ids[id] then acc_short = acc_short + 1 end
         end
       end
   return stored, cap, acc_n, acc_short
 end
 
+-- 1.1.13: the counts come from a pass in small steps over the chunks with poles (U.count_step, see count_tick),
+-- never from a count over the whole planet at once
 local function top_counts(s, pe, by_prod, by_cons, heavy)
   pe.cnt, pe.cntq, pe.cnt_t = pe.cnt or {}, pe.cntq or {}, pe.cnt_t or {}
   local cnt = pe.cnt
-  -- on a big planet one count per sample and no qualities: each costs tens of milliseconds
-  local budget = heavy and 0 or (pe.big and 1 or COUNT_CALLS)
-  local function count_top(by, limit, need_q)
+  if pe.cjob or not pe.pch then return cnt end      -- a pass is running, or the poles are not known yet
+  local want, stale = {}, false
+  local function pick(by, limit, need_q)
     local arr = {}
     for name, w in pairs(by) do arr[#arr + 1] = {name, w} end
-    table.sort(arr, function(a, b) return a[2] > b[2] end)
+    table.sort(arr, function(a, b) if a[2] ~= b[2] then return a[2] > b[2] end return a[1] < b[1] end)
     for i = 1, math.min(limit, #arr) do
       local name = arr[i][1]
-      if (cnt[name] == nil or game.tick - (pe.cnt_t[name] or 0) > COUNT_EVERY) and budget > 0 then
-        local per, total, calls = count_q(s, name, need_q)
-        budget = budget - calls
-        cnt[name] = total > 0 and total or false
-        pe.cntq[name] = per
-        pe.cnt_t[name] = game.tick
-      end
+      want[name] = want[name] or need_q
+      if cnt[name] == nil or game.tick - (pe.cnt_t[name] or 0) > COUNT_EVERY then stale = true end
     end
   end
-  count_top(by_prod, 30, not pe.big)      -- all sources: the maximum depends on them (with quality)
-  count_top(by_cons, 5, false)
+  pick(by_prod, 30, true)      -- all sources: the maximum depends on them (with quality)
+  pick(by_cons, 5, false)
+  if stale then
+    U.count_start(pe, want)
+    if pe.cjob then C.D().cjobs_any = true end
+  end
   return cnt
 end
 
@@ -107,8 +106,7 @@ local function burner_stats(pe, st)
     for _, e in ipairs(pe.burners or {}) do
       if e.valid then
         fn = fn + 1
-        local okb, stb = pcall(function() return e.status end)
-        if okb and stb == st.no_fuel then fm = fm + 1 end
+        if e.status == st.no_fuel then fm = fm + 1 end
       end
     end
     bc = {tick = game.tick, n = fn, miss = fm, fuel = fuel_energy(pe.burners)}
@@ -123,11 +121,9 @@ local function gen_stats(pe, st)
     for _, e in ipairs(list) do
       if e.valid then
         if e.type == "solar-panel" then solar = true end
-        local okg, stg = pcall(function() return e.status end)
-        if okg then
-          if stg == st.no_fuel then g_nofuel = g_nofuel + 1
-          elseif stg == st.no_input_fluid then g_nofluid = g_nofluid + 1 end
-        end
+        local status = e.status
+        if status == st.no_fuel then g_nofuel = g_nofuel + 1
+        elseif status == st.no_input_fluid then g_nofluid = g_nofluid + 1 end
       end
     end
   end
@@ -138,8 +134,8 @@ end
 function M.sample(only)
   local st = defines.entity_status
   for _, s in pairs(only and {only} or game.surfaces) do
-    if C.LOC(s) then
-      local key = C.location_key(s)
+    local key = C.loc(s)
+    if key then
       local pe = M.planet(key)
       -- after building rescan in 10 minutes, on a big planet too: a new outpost must not wait half an hour
       local stale = is_stale(pe)
@@ -195,13 +191,31 @@ function M.sample(only)
   end
 end
 
+-- building counts: one step of one planet's pass (planets one after another), about every 0.2 s
+function M.count_tick()
+  local d = C.D()
+  if not d.cjobs_any then return end
+  for _, s in pairs(game.surfaces) do
+    local key = C.loc(s)
+    if key then
+      local pe = M.planet(key)
+      if pe.cjob then
+        U.count_step(s, pe)
+        return
+      end
+    end
+  end
+  d.cjobs_any = nil     -- no pass left anywhere
+end
+
 -- spread over time: at most one planet with a stale sample every 2 seconds
 -- (not all planets in one tick)
 function M.sample_due()
   local best, best_t = nil, nil
   for _, s in pairs(game.surfaces) do
-    if C.LOC(s) then
-      local pe = M.planet(C.location_key(s))
+    local key = C.loc(s)
+    if key then
+      local pe = M.planet(key)
       local t = pe.last and pe.last.tick or -1
       -- with a net about every 20 s, without one now and then (a new pole marks it "dirty")
       local gap = next(pe.nets) and SAMPLE_GAP or 3600
@@ -276,8 +290,9 @@ function M.on_built(ent)
   if not (ent and ent.valid) then return end
   local t = ent.type
   if t ~= "electric-pole" and t ~= "accumulator" and t ~= "generator" then return end
-  if not C.LOC(ent.surface) then return end
-  local pe = M.planet(C.location_key(ent.surface))
+  local key = C.loc(ent.surface)
+  if not key then return end
+  local pe = M.planet(key)
   pe.dirty = true      -- rescanned on the next sample, at most once in 10 minutes (30 on a big planet)
   if t == "electric-pole" then
     local pos = ent.position
@@ -289,8 +304,8 @@ end
 function M.rows()
   local rows = {}
   for _, s in pairs(game.surfaces) do
-    if C.LOC(s) then
-      local key = C.location_key(s)
+    local key = C.loc(s)
+    if key then
       local pe = M.planet(key)
       local h = pe.hist[#pe.hist]
       local nets = 0

@@ -17,23 +17,17 @@ end
 -- over 10 minutes (get_flow_count), there are no own samples, data is there right after load
 local WINDOWS = {[10] = "ten_minutes", [60] = "one_hour"}   -- minutes -> statistics precision
 
-local cache = {}    -- planet -> {tick, rows}: counting each item x quality is cheap but not free, so once a minute
-local CACHE_TICKS = 3600
+local CACHE_TICKS = 3600    -- counting each item x quality is cheap but not free, so once a minute
 
 -- rows per planet: {item, by quality {total, rate}}, minutes covered
-function M.planet_rows(key, window)
-  window = WINDOWS[window or 10] and (window or 10) or 10
-  local ckey = key .. "/" .. window
-  local base = (C.D().qual_base or {})[key]
-  local hit = cache[ckey]
-  if hit and hit.base == base and game.tick - hit.tick < CACHE_TICKS and game.tick >= hit.tick then return hit.rows, window end
+local function count_rows(key, window)
   local s = C.surface(key)
-  if not (s and s.valid) then return nil, 0 end
+  if not (s and s.valid) then return nil end
   local ok, stats = pcall(function() return game.forces.player.get_item_production_statistics(s) end)
-  if not (ok and stats) then return nil, 0 end
+  if not (ok and stats) then return nil end
   local idx = defines.flow_precision_index[WINDOWS[window]]
   -- after a reset the totals count from the reset
-  local base = base or {}
+  local base = (C.D().qual_base or {})[key] or {}
   local quals = M.qualities()
   local rows = {}
   for item in pairs(stats.input_counts) do
@@ -56,8 +50,12 @@ function M.planet_rows(key, window)
     if any then rows[#rows + 1] = r end
   end
   table.sort(rows, function(a, b) return a.score > b.score end)
-  cache[ckey] = {tick = game.tick, rows = rows, base = (C.D().qual_base or {})[key]}
-  return rows, window
+  return rows
+end
+function M.planet_rows(key, window)
+  window = WINDOWS[window or 10] and (window or 10) or 10
+  local rows = C.cached("quality", key .. "/" .. window, CACHE_TICKS, function() return count_rows(key, window) end)
+  return rows, rows and window or 0
 end
 
 -- personal filter: category and hidden items

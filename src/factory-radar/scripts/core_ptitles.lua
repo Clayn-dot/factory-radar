@@ -222,14 +222,14 @@ end
 
 -- the list in use: built-in titles with admin edits plus his own
 local cache_ver, cache_list = nil, nil
-local planets_at, planets_n = -1e9, 0
 function C.titles()
   local cfg = storage.tr and storage.tr.cfg or {}
   -- planets are recounted every 10 seconds
-  if game.tick < planets_at or game.tick - planets_at >= 600 then
-    planets_at, planets_n = game.tick, 0
-    for _, s in pairs(game.surfaces) do if C.RP(s) then planets_n = planets_n + 1 end end
-  end
+  local planets_n = C.cached("planets", "n", 600, function()
+    local n = 0
+    for _, s in pairs(game.surfaces) do if C.RP(s) then n = n + 1 end end
+    return n
+  end)
   local ver = (storage.tr and storage.tr.titles_ver or 0) .. "/" .. planets_n
   if cache_list and cache_ver == ver then return cache_list end
   local over = cfg.title_over or {}

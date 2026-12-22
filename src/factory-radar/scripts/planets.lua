@@ -1,22 +1,12 @@
 -- Factory Radar: planet discovery, output snapshots per planet, history and the shift report
 local C = require("scripts.core")
+local SCI = require("scripts.science")
 local M = {}
 
--- science packs = items that labs accept (a plain "tool" type also falls under the filters)
-local SCIENCE, SET = nil, nil
-function M.science_names()
-  if not SCIENCE then
-    SCIENCE, SET = {}, {}
-    for _, lab in pairs(prototypes.get_entity_filtered{{filter = "type", type = "lab"}}) do
-      for _, name in pairs(lab.lab_inputs or {}) do
-        if not SET[name] and prototypes.item[name] then SET[name] = true; SCIENCE[#SCIENCE + 1] = name end
-      end
-    end
-    table.sort(SCIENCE)
-  end
-  return SCIENCE
-end
-function M.is_science(name) M.science_names(); return SET[name] == true end
+-- packs are what labs spend; "own" names also have the research data a planet makes for a pack assembled elsewhere
+M.science_names, M.is_science = SCI.packs, SCI.is_pack
+M.own_names, M.is_own = SCI.own, SCI.is_own
+M.made_here = SCI.made_here
 
 local function player_force() return game.forces.player end
 
@@ -130,7 +120,7 @@ local function static_info()
   if C.SE.active() then STATIC = {}; return STATIC end
   local planets, n_planets = visible_planets()
   local makes, rnames = {}, {}
-  for _, pack in ipairs(M.science_names()) do makes[pack] = {}; rnames[pack] = {} end
+  for _, pack in ipairs(M.own_names()) do makes[pack] = {}; rnames[pack] = {} end
   for _, r in pairs(prototypes.recipe) do
     local recycling = false
     for _, cat in ipairs(recipe_categories(r)) do if string.find(cat, "recycling", 1, true) then recycling = true end end
@@ -163,7 +153,7 @@ local function static_info()
 end
 
 -- warm-up: "own science" is computed in advance while nobody looks (prototypes only, nothing is written to storage)
-function M.warm() static_info() end
+function M.warm() M.own_names(); static_info() end
 
 -- where each pack was crafted: {pack = {planet = number}, total}
 local function crafted_where()
@@ -171,16 +161,10 @@ local function crafted_where()
   for _, s in pairs(game.surfaces) do
     if C.RP(s) then
       local key = C.key(s)
-      local ok, stats = pcall(function() return game.forces.player.get_item_production_statistics(s) end)
-      if key and ok and stats then
-        for _, pack in ipairs(M.science_names()) do
-          local ok2, n = pcall(stats.get_input_count, pack)
-          if ok2 and n and n > 0 then
-            out[pack] = out[pack] or {total = 0, by = {}}
-            out[pack].total = out[pack].total + n
-            out[pack].by[key] = n
-          end
-        end
+      for pack, n in pairs((SCI.counts(s))) do
+        out[pack] = out[pack] or {total = 0, by = {}}
+        out[pack].total = out[pack].total + n
+        out[pack].by[key] = n
       end
     end
   end
@@ -239,10 +223,9 @@ function M.recompute_native()
   end
   -- Nauvis: base science is its own (the signals above cannot tell it from "made everywhere")
   local nv = {}
-  M.science_names()
   for _, n in ipairs({"automation-science-pack", "logistic-science-pack", "military-science-pack", "chemical-science-pack",
     "production-science-pack", "utility-science-pack"}) do
-    if SET[n] then nv[#nv + 1] = n end
+    if M.is_own(n) then nv[#nv + 1] = n end
   end
   if #nv > 0 then
     native.nauvis = nv
@@ -262,7 +245,7 @@ function M.native(key)
   local ov = d.cfg.native_override and d.cfg.native_override[key]
   if ov then
     local list = {}
-    for _, pack in ipairs(M.science_names()) do if ov[pack] then list[#list + 1] = pack end end
+    for _, pack in ipairs(M.own_names()) do if ov[pack] then list[#list + 1] = pack end end
     return list, true
   end
   return d.native[key] or {}, false
@@ -283,10 +266,7 @@ end
 -- was this pack made on any platform?
 local function made_in_orbit(pack)
   for _, s in pairs(game.surfaces) do
-    if s.valid and s.platform then
-      local ok, n = pcall(function() return game.forces.player.get_item_production_statistics(s).get_input_count(pack) end)
-      if ok and n and n > 0 then return true end
-    end
+    if s.valid and s.platform and SCI.counts(s)[pack] then return true end
   end
   return false
 end
@@ -297,24 +277,8 @@ function M.totals(surface)
   for _, v in pairs(stats.input_counts) do out = out + v end
   -- science: all kinds of packs MADE here (all qualities); brought in and eaten by labs do not count
   local sci = 0
-  local counts = stats.input_counts
-  for _, name in ipairs(M.science_names()) do
-    local n = counts[name]
-    if type(n) == "table" then local s = 0 for _, v in pairs(n) do s = s + v end n = s end
-    if n then sci = sci + n end
-  end
+  for name, n in pairs((SCI.counts(surface))) do if M.is_science(name) then sci = sci + n end end
   return out, sci
-end
-
--- packs produced on this surface: {name = number}
-local function planet_packs(surface)
-  local stats = player_force().get_item_production_statistics(surface)
-  local out = {}
-  for _, name in ipairs(M.science_names()) do
-    local ok, n = pcall(stats.get_input_count, name)
-    if ok and n and n > 0 then out[name] = n end
-  end
-  return out
 end
 
 -- planet science step: is it ready, list {pack, ready}
@@ -358,7 +322,7 @@ function M.check(surface, silent)
   local key = C.key(surface)
   local st = C.PL(key)
   st.packs = st.packs or {}
-  local made = planet_packs(surface)
+  local made = SCI.counts(surface)
   for name in pairs(made) do
     if not st.packs[name] then st.packs[name] = game.tick end
     if not st.science then st.science = game.tick; st.pack = name end
@@ -394,6 +358,22 @@ function M.check_all(silent)
   C.team_check("mastered", (C.count_mastered()), silent)
 end
 
+-- the regular check goes one planet per call: the silo search walks a whole planet
+function M.check_start()
+  M.recompute_native()
+  local queue = {}
+  for _, s in pairs(game.surfaces) do if C.RP(s) then queue[#queue + 1] = C.key(s) end end
+  C.D().pcheck = queue
+end
+function M.check_step()
+  local queue = C.D().pcheck
+  if not queue then return end
+  local key = table.remove(queue)
+  if key then M.check(C.surface(key), false) return end
+  C.D().pcheck = nil
+  C.team_check("mastered", (C.count_mastered()), false)
+end
+
 function M.on_rocket_launched(e)
   local silo = e.rocket_silo
   if silo and silo.valid and C.RP(silo.surface) then
@@ -417,6 +397,29 @@ function M.snapshot_all()
       end
     end
   end
+end
+
+-- the list of packs changed in 1.0.13 / 1.1.14: old snapshots counted plain items as packs, so packs are counted anew.
+-- true when it was done now
+local SCI_RULE = 2
+function M.rebase_science()
+  local d = C.D()
+  if d.sci_rule == SCI_RULE then return false end
+  d.sci_rule = SCI_RULE
+  for _, s in pairs(game.surfaces) do
+    local st = C.RP(s) and C.PL(C.key(s)) or nil
+    if st and (st.snap or st.base) then
+      local _, sci = M.totals(s)
+      if st.snap then st.snap.sci = sci end
+      if st.base then st.base.sci = math.min(st.base.sci, sci) end
+      st.science, st.pack = nil, nil
+      for pack, tick in pairs(st.packs or {}) do
+        if not M.is_own(pack) then st.packs[pack] = nil
+        elseif not st.science or tick < st.science or (tick == st.science and pack < st.pack) then st.science, st.pack = tick, pack end
+      end
+    end
+  end
+  return true
 end
 
 -- Records are a RATE (items per hour of game time), so shifts of any length compare fairly.
@@ -561,21 +564,6 @@ function M.close_shift()
   if #rows == 0 or not C.S("tr-planet-report") then return nil end
 
   return report_text(rows)
-end
-
--- all kinds of packs produced on this surface (whole game), biggest first
-function M.made_here(surface)
-  local out = {}
-  local ok, stats = pcall(game.forces.player.get_item_production_statistics, surface)
-  if not (ok and stats) then return out end
-  local counts = stats.input_counts
-  for _, name in ipairs(M.science_names()) do
-    local n = counts[name]
-    if type(n) == "table" then local s = 0 for _, v in pairs(n) do s = s + v end n = s end
-    if n and n > 0 then out[#out + 1] = {name, n} end
-  end
-  table.sort(out, function(a, b) return a[2] > b[2] end)
-  return out
 end
 
 return M

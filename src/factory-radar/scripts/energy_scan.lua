@@ -50,11 +50,9 @@ local function shortage_kind(pe)
       for _, m in ipairs(list) do
         if m.valid then
           good = good + 1
-          local ok, status = pcall(function() return m.status end)
-          if ok then
-            if status == st.no_power then n_none = n_none + 1
-            elseif status == st.low_power then n_low = n_low + 1 end
-          end
+          local status = m.status      -- hundreds of these a second, so no pcall: any entity has this field
+          if status == st.no_power then n_none = n_none + 1
+          elseif status == st.low_power then n_low = n_low + 1 end
         end
       end
       -- "no power" when at least half of the checked machines lack it; "not enough" when at least a quarter work below full
@@ -307,6 +305,87 @@ end
 
 local function sum(t) local n = 0; for _, v in pairs(t) do n = n + v end; return n end
 
+-- ---------------------------------------------------------------------------------------------- building counts
+-- 1.1.13: how many sources and consumers of each name stand on a planet is counted in small steps over the chunks
+-- with poles and the ring of chunks around them (a source or machine always stands within reach of a pole), all
+-- wanted names in one pass. Before, every name was one count over the whole planet, which on a big base took tens
+-- of milliseconds at once, every sample.
+local CJ_UNITS = 25          -- work of one step: a chunk costs 1, a found building 0.1
+local function count_chunks(pe)
+  local p = pe.pch or {}
+  if pe.cch and pe.cch_n == #p and pe.cch_t == pe.pch_t then return pe.cch end
+  local set, list = {}, {}
+  for i = 1, #p, 2 do
+    local x, y = p[i], p[i + 1]
+    for dx = -1, 1 do
+      for dy = -1, 1 do
+        local k = chunk_key(x + dx, y + dy)
+        if not set[k] then set[k] = true; list[#list + 1] = x + dx; list[#list + 1] = y + dy end
+      end
+    end
+  end
+  pe.cch, pe.cch_n, pe.cch_t = list, #p, pe.pch_t
+  pe.cch_v = (pe.cch_v or 0) + 1
+  return list
+end
+
+-- want: {name = true when the qualities are needed}
+local function count_start(pe, want)
+  local names = {}
+  for n in pairs(want) do names[#names + 1] = n end
+  if #names == 0 then return end
+  table.sort(names)
+  local q = {}
+  for _, n in ipairs(names) do q[n] = want[n] and true or false end
+  count_chunks(pe)
+  pe.cjob = {names = names, q = q, i = 1, acc = {}, v = pe.cch_v}
+end
+
+-- one step; true when the pass is over (the counts are then written)
+local function count_step(s, pe)
+  local job = pe.cjob
+  local ch = count_chunks(pe)
+  if job.v ~= pe.cch_v then job.i, job.acc, job.v = 1, {}, pe.cch_v end    -- the chunk list changed meanwhile: start over
+  local force = game.forces.player
+  local units = CJ_UNITS
+  while units > 0 and job.i <= #ch do
+    local x0, y0 = ch[job.i] * 32, ch[job.i + 1] * 32
+    job.i = job.i + 2
+    units = units - 1
+    local ok, list = pcall(s.find_entities_filtered, {area = {{x0, y0}, {x0 + 32, y0 + 32}}, name = job.names, force = force})
+    if ok then
+      for _, e in ipairs(list) do
+        units = units - 0.1
+        local pos = e.position
+        -- a building on a chunk border is found from both chunks: it counts where its centre is
+        if pos.x >= x0 and pos.x < x0 + 32 and pos.y >= y0 and pos.y < y0 + 32 then
+          local nm = e.name
+          local a = job.acc[nm]
+          if not a then a = {}; job.acc[nm] = a end
+          local qn = "normal"
+          if job.q[nm] then
+            local okq, qq = pcall(function() return e.quality.name end)
+            if okq and qq then qn = qq end
+          end
+          a[qn] = (a[qn] or 0) + 1
+        end
+      end
+    end
+  end
+  if job.i <= #ch then return false end
+  pe.cnt, pe.cntq, pe.cnt_t = pe.cnt or {}, pe.cntq or {}, pe.cnt_t or {}
+  for _, nm in ipairs(job.names) do
+    local per = job.acc[nm] or {}
+    local total = 0
+    for _, n in pairs(per) do total = total + n end
+    pe.cnt[nm] = total > 0 and total or false
+    pe.cntq[nm] = per
+    pe.cnt_t[nm] = game.tick
+  end
+  pe.cjob = nil
+  return true
+end
+
 -- "passport" of a building type: how much it gives and spends at best, with quality. Read from prototypes once
 -- and remembered (not world state, recomputed the same for everyone on every load)
 local PASS = {}
@@ -416,6 +495,8 @@ U.capacity_of = capacity_of
 U.sum = sum
 U.fuel_energy = fuel_energy
 U.count_q = count_q
+U.count_start = count_start
+U.count_step = count_step
 U.pass = pass
 U.SOURCE_TYPES = SOURCE_TYPES
 U.solar_factor = solar_factor

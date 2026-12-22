@@ -177,7 +177,7 @@ function M.fill_settings(p, pane, gs)
   -- a planet's own science (auto detection can be overridden)
   heading(sv, {"tr-cfg.native"})
   muted(sv, {"tr-cfg.native-hint"})
-  local packs = PL.science_names()
+  local packs = PL.own_names()
   local planets = C.planets_list()
   for _, key in ipairs(planets) do
     local list, manual = PL.native(key)

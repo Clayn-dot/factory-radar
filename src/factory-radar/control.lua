@@ -75,6 +75,8 @@ local function setup()
   ST.mark_existing()
   -- quiet recheck on every load: granted packs and planet discovery
   C.D().planets_marked = true
+  C.D().cache = nil
+  if P.rebase_science() then RS.science_tick(true) end
   P.check_all(true)
   if C.space_unlocked() then C.mark_start_crew() end
   P.snapshot_all()
@@ -159,6 +161,8 @@ script.on_nth_tick(211, C.safe(function()
 end))
 -- scan plain containers for the item search, one planet at a time (does nothing until a search is on)
 script.on_nth_tick(7, C.safe(G.scan_tick))
+script.on_nth_tick(13, C.safe(EN.count_tick))     -- building counts of the power window, a small step at a time
+script.on_nth_tick(43, C.safe(P.check_step))       -- planet check, one planet per call after check_start
 script.on_nth_tick(31, C.safe(EN.sample_due))      -- one planet per call, each planet with a grid about every 20 s
 script.on_nth_tick(2, C.safe(CEN.step))           -- building count step, does nothing while it is not running
 script.on_nth_tick(6, C.safe(AFK.animate))
@@ -172,7 +176,7 @@ script.on_nth_tick(3600, C.safe(function()
 end))
 script.on_nth_tick(18011, C.safe(function()
   CB.reset_cache()
-  P.check_all(false)
+  P.check_start()
   local rd, rt = RS.progress()
   if rt > 0 then C.team_check("research", math.floor(rd / rt * 100), false) end
 end))

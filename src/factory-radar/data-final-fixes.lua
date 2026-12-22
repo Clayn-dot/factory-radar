@@ -27,16 +27,21 @@ local function tile_effect_entity(name)
   return false
 end
 
+local function unwanted(x)
+  return type(x) == "table" and (x.type == "destroy-cliffs" or x.type == "set-tile"
+    or (x.type == "create-entity" and tile_effect_entity(x.entity_name)))
+end
+
 local function fix(t)
   if type(t) ~= "table" then return end
-  for i = #t, 1, -1 do
-    local x = t[i]
-    if type(x) == "table" then
-      if x.type == "destroy-cliffs" or x.type == "set-tile"
-        or (x.type == "create-entity" and tile_effect_entity(x.entity_name)) then
-        table.remove(t, i)
-      end
+  for i = #t, 1, -1 do if unwanted(t[i]) then table.remove(t, i) end end
+  -- effects can be one table instead of a list, and the game does not load an empty list
+  for _, k in ipairs({"target_effects", "source_effects"}) do
+    local e = t[k]
+    if type(e) == "table" and not unwanted(e) then
+      for i = #e, 1, -1 do if unwanted(e[i]) then table.remove(e, i) end end
     end
+    if unwanted(e) or (type(e) == "table" and next(e) == nil) then t[k] = nil end
   end
   if t.type == "area" or t.type == "direct" then t.force = "same" end
   if type(t.projectile) == "string" and names[t.projectile] then t.projectile = names[t.projectile] end
@@ -48,6 +53,7 @@ for from, to in pairs(names) do
   local c = table.deepcopy(proj[from])
   c.name = to
   fix(c.action)
+  fix(c.final_action)
   copies[#copies + 1] = c
 end
 data:extend(copies)

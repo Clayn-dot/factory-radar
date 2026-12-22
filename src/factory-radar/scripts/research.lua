@@ -1,6 +1,7 @@
 -- Factory Radar: research progress, levels of infinite technologies and science milestones
 local C = require("scripts.core")
 local P = require("scripts.planets")
+local SCI = require("scripts.science")
 local M = {}
 
 local INF = 4000000000
@@ -132,17 +133,12 @@ M.MILESTONES = {1, 1000, 10000, 100000, 1000000, 1000000000}
 -- packs produced by type, sum over all surfaces; and where the most was made
 local function produced()
   local tot, where = {}, {}
-  local f = game.forces.player
   for _, s in pairs(game.surfaces) do
     if s.valid then
-      local ok, stats = pcall(f.get_item_production_statistics, s)
-      if ok and stats then
-        for _, name in ipairs(P.science_names()) do
-          local ok2, n = pcall(stats.get_input_count, name)
-          if ok2 and n and n > 0 then
-            tot[name] = (tot[name] or 0) + n
-            if not where[name] or n > where[name].n then where[name] = {n = n, s = s} end
-          end
+      for name, n in pairs((SCI.counts(s))) do
+        if SCI.is_pack(name) then
+          tot[name] = (tot[name] or 0) + n
+          if not where[name] or n > where[name].n then where[name] = {n = n, s = s} end
         end
       end
     end
@@ -192,7 +188,6 @@ end
 function M.consumption()
   local out = {}
   local idx = defines.flow_precision_index.ten_minutes
-  local f = game.forces.player
   local now = game.tick
   -- spent by labs over 10 minutes, per minute
   local spent, oldest = {}, now
@@ -204,30 +199,27 @@ function M.consumption()
     end
   end
   local minutes = math.min(10, math.max(1, (now - (oldest - 3600)) / 3600))
-  for _, name in ipairs(P.science_names()) do
-    local made, where, wbest, wplat = 0, nil, 0, false
-    for _, s in pairs(game.surfaces) do
-      if s.valid and (C.LOC(s) or s.platform) then
-        local ok, st = pcall(f.get_item_production_statistics, s)
-        if ok and st then
-          local okm, m = pcall(st.get_flow_count, {name = name, category = "input", precision_index = idx})
-          if okm and m then
-            made = made + m
-            if m > wbest then
-              wbest = m
-              if s.platform then where, wplat = s.platform.name, true
-              else where, wplat = C.location_key(s), false end
-            end
-          end
-        end
+  -- each surface is asked once, and only for packs it ever made: modded games have a hundred kinds of science
+  local made, best = {}, {}
+  for _, s in pairs(game.surfaces) do
+    local plat = s.valid and s.platform
+    local key = plat and plat.name or C.loc(s)
+    if key then
+      local counts, stats = SCI.counts(s)
+      for name in pairs(counts) do
+        local m = SCI.is_pack(name) and SCI.rate(stats, name, idx) or 0
+        made[name] = (made[name] or 0) + m
+        if m > (best[name] and best[name].m or 0) then best[name] = {m = m, where = key, plat = plat and true or false} end
       end
     end
-    local sp = (spent[name] or 0) / minutes
-    if made > 0.05 or sp > 0.05 then
-      out[#out + 1] = {name = name, made = made, spent = sp, where = where, platform = wplat}
+  end
+  for _, name in ipairs(SCI.packs()) do
+    local sp, b = (spent[name] or 0) / minutes, best[name]
+    if (made[name] or 0) > 0.05 or sp > 0.05 then
+      out[#out + 1] = {name = name, made = made[name] or 0, spent = sp, where = b and b.where, platform = b and b.plat or false}
     end
   end
-  table.sort(out, function(a, b) return a.spent > b.spent end)
+  table.sort(out, function(a, b) if a.spent ~= b.spent then return a.spent > b.spent end return a.name < b.name end)
   return out
 end
 
@@ -242,7 +234,7 @@ function M.milestone_rows()
   local r = R()
   local rows = {}
   for name, m in pairs(r.ms or {}) do
-    if prototypes.item[name] then rows[#rows + 1] = {name = name, m = m, first = m[1] and (m[1].tick or -1) or math.huge} end
+    if P.is_science(name) then rows[#rows + 1] = {name = name, m = m, first = m[1] and (m[1].tick or -1) or math.huge} end
   end
   table.sort(rows, function(a, b) if a.first ~= b.first then return a.first < b.first end return a.name < b.name end)
   return rows

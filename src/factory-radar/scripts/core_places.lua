@@ -42,6 +42,13 @@ function C.LOC(surface)
   return key ~= nil and not C.ignored(key)
 end
 
+-- key of a counted place or nil, for loops that need the key anyway
+function C.loc(surface)
+  local key = C.location_key(surface)
+  if key and not C.ignored(key) then return key end
+  return nil
+end
+
 -- surface by planet/zone key: regular planets, then surfaces by name, then an SE zone
 function C.surface(key)
   if not key then return nil end

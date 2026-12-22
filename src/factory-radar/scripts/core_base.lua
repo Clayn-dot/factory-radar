@@ -226,11 +226,30 @@ function C.pp_add(tbl, name, surface, n)
   t[name][key] = (t[name][key] or 0) + n
 end
 
+-- records already filled up; only saves work, the result is the same without it
+local FULL = setmetatable({}, {__mode = "k"})
 function C.rec(tbl, name)
   local r = tbl[name]
+  if r and FULL[r] then return r end
   if not r then r = C.blank(); tbl[name] = r end
   for _, k in pairs(C.COUNTERS) do r[k] = r[k] or 0 end
+  FULL[r] = true
   return r
+end
+
+-- cached value that depends on the world. It lives in storage: a local cache differs between the server
+-- and a player who has just joined, and what is drawn from it would desync
+function C.cached(group, key, ttl, make)
+  local d = C.D()
+  d.cache = d.cache or {}
+  local g = d.cache[group] or {}
+  d.cache[group] = g
+  local hit = g[key]
+  if hit and game.tick >= hit.tick and game.tick - hit.tick < ttl then return hit.v end
+  for k, h in pairs(g) do if game.tick < h.tick or game.tick - h.tick >= ttl then g[k] = nil end end
+  local v = make()
+  g[key] = {tick = game.tick, v = v}
+  return v
 end
 
 function C.add(name, key, n)

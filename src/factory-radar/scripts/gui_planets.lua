@@ -92,7 +92,7 @@ local function native_editor(p, col, key, hmanual)
   local grid = ebox.add{type = "table", column_count = 16}
   grid.style.horizontal_spacing = 0
   grid.style.vertical_spacing = 0
-  for _, pk in ipairs(P.science_names()) do
+  for _, pk in ipairs(P.own_names()) do
     local it = prototypes.item[pk]
     local b = grid.add{type = "sprite-button", sprite = "item/" .. pk, style = "slot_button", toggled = on[pk] or false,
       tags = {tr = "cfg_native", planet = key, pack = pk}, tooltip = it and it.localised_name or pk}
@@ -174,7 +174,7 @@ local function made_lines(col, r, key)
     for _, pk in ipairs(native_list) do nat[pk] = true end
     local items, nat_packs, other_packs = {}, {}, {}
     for _, m in ipairs(made) do
-      if P.is_science(m[1]) then
+      if P.is_own(m[1]) then
         if nat[m[1]] then nat_packs[#nat_packs + 1] = m else other_packs[#other_packs + 1] = m end
       else
         items[#items + 1] = m
