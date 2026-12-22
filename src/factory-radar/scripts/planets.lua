@@ -271,7 +271,9 @@ local function made_in_orbit(pack)
   return false
 end
 
-function M.totals(surface)
+-- kept = the packs may be up to a minute old (the window); shift borders are always exact
+function M.totals(surface, kept)
+  if not kept then SCI.renew(surface) end
   local stats = player_force().get_item_production_statistics(surface)
   local out = 0
   for _, v in pairs(stats.input_counts) do out = out + v end
@@ -303,11 +305,39 @@ function M.science_state(key)
   return all, list
 end
 
-local function planet_silo(surface)
-  for _, e in pairs(surface.find_entities_filtered{type = "rocket-silo", force = player_force()}) do
-    if e.valid and e.energy > 0 then return e end
+-- how many silos the team has everywhere: the game keeps this number itself, so asking costs nothing
+local SILOS = nil
+local function silo_total()
+  if not SILOS then
+    SILOS = {}
+    for name in pairs(prototypes.get_entity_filtered{{filter = "type", type = "rocket-silo"}}) do SILOS[#SILOS + 1] = name end
+  end
+  local n = 0
+  for _, name in ipairs(SILOS) do n = n + player_force().get_entity_count(name) end
+  return n
+end
+
+-- a working silo on this planet. The search walks the whole planet, so it is made once and again only when silos
+-- appeared that nobody reported (a script); the ones found or built wait in silo_wait until they get power
+local function planet_silo(surface, st)
+  local total = silo_total()
+  if not st.silo_known or total > st.silo_known then
+    st.silo_wait = surface.find_entities_filtered{type = "rocket-silo", force = player_force()}
+  end
+  st.silo_known = total
+  for i = #st.silo_wait, 1, -1 do
+    local e = st.silo_wait[i]
+    if not e.valid then table.remove(st.silo_wait, i)
+    elseif e.energy > 0 then st.silo_wait = nil return e end
   end
   return nil
+end
+function M.on_built(ent)
+  if not (ent and ent.valid) or ent.type ~= "rocket-silo" then return end
+  for _, st in pairs(C.D().planets) do if st.silo_known then st.silo_known = st.silo_known + 1 end end
+  local key = C.RP(ent.surface) and C.key(ent.surface)
+  local st = key and C.PL(key)
+  if st and st.silo_wait then table.insert(st.silo_wait, ent) end
 end
 
 local function top_builder(key)
@@ -332,7 +362,7 @@ function M.check(surface, silent)
   if st.mastered and not sci_done then st.mastered = nil end
   if st.mastered then return end
   if not st.silo then
-    local silo = planet_silo(surface)
+    local silo = planet_silo(surface, st)
     if silo then st.silo = game.tick; st.silo_name = silo.name end
   end
   if sci_done and st.silo then
@@ -439,7 +469,7 @@ function M.live(scope)
       local st = C.PL(key)
       local from = scope == "total" and st.base or st.snap
       if from then
-        local out, sci = M.totals(s)
+        local out, sci = M.totals(s, true)
         local dout = math.max(0, out - from.out)
         local ticks = game.tick - (from.tick or game.tick)
         local load, vs = nil, nil

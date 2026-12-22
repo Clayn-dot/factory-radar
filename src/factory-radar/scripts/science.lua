@@ -1,6 +1,7 @@
 -- Factory Radar: which items are science packs
 -- "What a lab accepts" is not enough: mods have labs that take gears, steel or fish, technologies that cost them,
 -- and other labs that copy the whole list. Everything here comes from prototypes, so the caches are multiplayer safe
+local C = require("scripts.core")
 local M = {}
 
 local PACKS, PACK_SET = nil, nil      -- real packs: a lab takes it, a technology costs it, not a plain item
@@ -83,32 +84,88 @@ local function qualities()
   return QUALS
 end
 
--- packs made on this surface over the whole game, all qualities: {name = number}, and the statistics they came from
-function M.counts(surface)
+-- made of each pack by quality: {pack = {quality = number}}. 2.1 gives the whole table in one read, 2.0 is asked one by one
+local BY_QUALITY = nil
+local function by_quality(stats)
   local out = {}
-  local ok, stats = pcall(game.forces.player.get_item_production_statistics, surface)
-  if not (ok and stats) then return out, nil end
+  local ok, all = true, nil
+  if BY_QUALITY ~= false then ok, all = pcall(function() return stats.input_quality_counts end) end
+  BY_QUALITY = ok and all ~= nil
+  if BY_QUALITY then
+    for q, list in pairs(all) do
+      for _, name in ipairs(M.own()) do
+        if list[name] and list[name] > 0 then out[name] = out[name] or {}; out[name][q] = list[name] end
+      end
+    end
+    return out
+  end
   local seen = stats.input_counts
   for _, name in ipairs(M.own()) do
     if seen[name] then
-      local n = 0
-      for _, q in ipairs(qualities()) do n = n + stats.get_input_count({name = name, quality = q}) end
-      if n > 0 then out[name] = n end
+      for _, q in ipairs(qualities()) do
+        local n = stats.get_input_count({name = name, quality = q})
+        if n > 0 then out[name] = out[name] or {}; out[name][q] = n end
+      end
     end
   end
-  return out, stats
+  return out
 end
 
--- how many of this pack are made per minute, all qualities
-function M.rate(stats, name, precision)
-  local n = 0
-  for _, q in ipairs(qualities()) do
-    local id = {name = name, quality = q}
-    if stats.get_input_count(id) > 0 then
-      n = n + stats.get_flow_count{name = id, category = "input", precision_index = precision}
+-- What a surface made is asked from the game here only and kept in storage: n = packs over the whole game, rate = packs
+-- per minute over 10 minutes, all qualities. Everything else in the mod reads the kept numbers
+function M.renew(surface)
+  local e = {n = {}, rate = {}}
+  local ok, stats = pcall(game.forces.player.get_item_production_statistics, surface)
+  if ok and stats then
+    for name, per in pairs(by_quality(stats)) do
+      local n, rate = 0, 0
+      for q, v in pairs(per) do
+        n = n + v
+        if PACK_SET[name] then
+          rate = rate + stats.get_flow_count{name = {name = name, quality = q}, category = "input",
+            precision_index = defines.flow_precision_index.ten_minutes}
+        end
+      end
+      e.n[name], e.rate[name] = n, rate
     end
   end
-  return n
+  local d = C.D()
+  d.made = d.made or {}
+  d.made[surface.index] = e
+  return e
+end
+
+local function kept(surface)
+  local made = C.D().made
+  return made and made[surface.index] or M.renew(surface)
+end
+function M.counts(surface) return kept(surface).n end
+function M.rates(surface) return kept(surface).rate end
+
+function M.renew_all()
+  C.D().made, C.D().madeq = nil, nil
+  for _, s in pairs(game.surfaces) do if s.valid then M.renew(s) end end
+end
+
+-- once a minute all surfaces are queued, then one is renewed per call: a tick never pays for more than one
+function M.renew_start()
+  local d = C.D()
+  if d.madeq then return end
+  local queue, there = {}, {}
+  for _, s in pairs(game.surfaces) do queue[#queue + 1] = s.index; there[s.index] = true end
+  for index in pairs(d.made or {}) do if not there[index] then d.made[index] = nil end end
+  d.madeq = queue
+end
+-- true when the last surface is done
+function M.renew_step()
+  local d = C.D()
+  if not d.madeq then return false end
+  local index = table.remove(d.madeq)
+  local s = index and game.get_surface(index)
+  if s and s.valid then M.renew(s) end
+  if d.madeq[1] then return false end
+  d.madeq = nil
+  return true
 end
 
 -- the same packs as a list, biggest first

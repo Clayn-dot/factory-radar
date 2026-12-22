@@ -71,188 +71,201 @@ local function shortage_kind(pe)
   return kind, ids, frac
 end
 
+-- ---------------------------------------------------------------------------------------------- building search
+-- Everything heavy goes in small steps: M.step in energy.lua gives a budget of game calls every other tick.
+-- Poles are searched chunk by chunk, then accumulators, sources, machines and burners in the chunks around the poles
+-- (a building always stands within reach of a pole), so no search ever walks a whole planet at once
+local REFS = 6          -- machines polled per net
+local SOURCES = 4       -- remembered sources per net
+local BURNERS = 400
+local NETS_CAP = 150    -- nets tracked on a planet: the ones with the most poles, the rest are small pieces
+local CHUNK_COST = 8    -- one search in a chunk, in game calls
+local SCAN_V = 3
+
 local SOURCE_TYPES = {"generator", "burner-generator", "solar-panel", "fusion-generator", "lightning-attractor",
   "electric-energy-interface"}
-local REFS = 6          -- machines per net
-local SOURCES = 4       -- remembered sources per net
-
-local BIG_POLES = 5000      -- from this many poles a planet is big: counts are rarer and without qualities
-local BIG_ENTITIES = 50000  -- from this many buildings a planet is big even with few poles (a conveyor base)
-local NETS_CAP = 150        -- nets tracked on a planet (on such a base the rest are small pieces)
-local STEP_UNITS = 2500     -- work of one pole search step (a chunk costs CHUNK_COST, a pole 1)
-local CHUNK_COST = 5
-local FULL_EVERY = 720 * 3600   -- every 12 hours all chunks of a planet are viewed again, between them only chunks with poles
+local BURNER_TYPES = {"reactor", "boiler", "fusion-reactor", "burner-generator"}
+-- the engine has all these types whatever mods are on; a type it does not know would be an error
+local function known(list)
+  local all, out = defines.prototypes and defines.prototypes.entity, {}
+  for _, t in ipairs(list) do if not all or all[t] then out[#out + 1] = t end end
+  return out
+end
+local function set_of(list) local s = {} for _, t in ipairs(list) do s[t] = true end return s end
+local IS_SOURCE, IS_BURNER, IS_MACHINE = set_of(SOURCE_TYPES), set_of(BURNER_TYPES), set_of(CHECK_TYPES)
+local GEAR_TYPES = {"accumulator", "generator", "burner-generator", "solar-panel", "fusion-generator", "lightning-attractor",
+  "electric-energy-interface", "reactor", "boiler", "fusion-reactor"}
+for _, t in ipairs(CHECK_TYPES) do GEAR_TYPES[#GEAR_TYPES + 1] = t end
+SOURCE_TYPES, BURNER_TYPES, GEAR_TYPES = known(SOURCE_TYPES), known(BURNER_TYPES), known(GEAR_TYPES)
 
 local function chunk_key(x, y) return (x + 32768) * 65536 + (y + 32768) end
+local function chunk_area(x, y) return {{x * 32, y * 32}, {x * 32 + 32, y * 32 + 32}} end
 
 -- remember a chunk with a pole (also called when a pole is built, so a far outpost is not lost until the next full pass)
 local function add_pchunk(pe, x, y)
   local k = chunk_key(x, y)
   pe.pch_set = pe.pch_set or {}
   pe.pch = pe.pch or {}
-  if not pe.pch_set[k] then pe.pch_set[k] = true; pe.pch[#pe.pch + 1] = x; pe.pch[#pe.pch + 1] = y end
-  local job = pe.scan_job
-  if job and job.full and job.newp then job.newp[#job.newp + 1] = x; job.newp[#job.newp + 1] = y end
+  if pe.pch_set[k] then return end
+  pe.pch_set[k] = true
+  pe.pch[#pe.pch + 1] = x; pe.pch[#pe.pch + 1] = y
+  local job = pe.scan_job      -- built while poles are searched: the list is about to be replaced
+  if job and job.newp then job.newp[#job.newp + 1] = x; job.newp[#job.newp + 1] = y end
 end
 U.add_pchunk = add_pchunk
 
-local function all_chunks(s)
-  local all = {}
-  for ch in s.get_chunks() do all[#all + 1] = ch.x; all[#all + 1] = ch.y end
-  return all
+-- chunks with poles and the ring around them
+local function near_poles(pe)
+  local p = pe.pch or {}
+  if pe.cch and pe.cch_n == #p and pe.cch_t == pe.pch_t then return pe.cch end
+  local set, list = {}, {}
+  for i = 1, #p, 2 do
+    local x, y = p[i], p[i + 1]
+    for dx = -1, 1 do
+      for dy = -1, 1 do
+        local k = chunk_key(x + dx, y + dy)
+        if not set[k] then set[k] = true; list[#list + 1] = x + dx; list[#list + 1] = y + dy end
+      end
+    end
+  end
+  pe.cch, pe.cch_n, pe.cch_t = list, #p, pe.pch_t
+  pe.cch_v = (pe.cch_v or 0) + 1
+  return list
 end
 
-local function scan_poles(s, pe, job, force)
-  if not job.chunks then
-    local full = not pe.pch or not pe.pch_t or game.tick - pe.pch_t > FULL_EVERY
-    job.full, job.newp = full, {}
-    job.chunks = full and all_chunks(s) or pe.pch
-    job.ci, job.poles, job.nn = 1, 0, 0
+-- All chunks of a planet are listed once. After that poles are looked for where they were and in the ring around, and a
+-- built pole reports its chunk itself, so the list follows the base without going through the whole map again
+local function scan_start(s, pe)
+  local chunks = pe.pch_t and near_poles(pe)
+  if not chunks then
+    chunks = {}
+    for ch in s.get_chunks() do chunks[#chunks + 1] = ch.x; chunks[#chunks + 1] = ch.y end
   end
-  local units, ch = pe.scanned and STEP_UNITS or STEP_UNITS * 3, job.chunks      -- the first scan of a planet uses a bigger step so data appears quickly
-  while units > 0 and job.ci <= #ch do
-    local x, y = ch[job.ci], ch[job.ci + 1]
-    job.ci = job.ci + 2
-    units = units - CHUNK_COST
-    local okc, list = pcall(s.find_entities_filtered, {area = {{x * 32, y * 32}, {x * 32 + 32, y * 32 + 32}}, type = "electric-pole", force = force})
-    if okc and #list > 0 then
-      if job.full then job.newp[#job.newp + 1] = x; job.newp[#job.newp + 1] = y end
-      for _, pole in ipairs(list) do
-        units = units - 1
-        job.poles = job.poles + 1
-        if job.nn < NETS_CAP then
-          local id = pole.electric_network_id
-          if id and not job.nets[id] then job.nets[id] = pole; job.nn = job.nn + 1 end
+  pe.scan_job = {v = SCAN_V, stage = 1, chunks = chunks, i = 1, nn = 0, nets = {}, poles = {}, newp = {},
+    acc = {}, cap = 0, acc_net = {}, iso = 0, gens = {}, refs = {}, burners = {}}
+end
+
+local function scan_poles(s, job, force, x, y)
+  local list = s.find_entities_filtered{area = chunk_area(x, y), type = "electric-pole", force = force}
+  if #list > 0 then job.newp[#job.newp + 1] = x; job.newp[#job.newp + 1] = y end
+  for _, pole in ipairs(list) do
+    local id = pole.electric_network_id
+    if id then
+      if not job.nets[id] then job.nets[id] = pole; job.nn = job.nn + 1 end
+      job.poles[id] = (job.poles[id] or 0) + 1
+    end
+  end
+  return #list
+end
+
+local function keep_biggest(job)
+  if job.nn > NETS_CAP then
+    local ids, poles = {}, job.poles
+    for id in pairs(job.nets) do ids[#ids + 1] = id end
+    table.sort(ids, function(a, b) if poles[a] ~= poles[b] then return poles[a] > poles[b] end return a < b end)
+    for i = NETS_CAP + 1, #ids do job.nets[ids[i]] = nil end
+    job.nn = NETS_CAP
+  end
+  job.poles = nil
+end
+
+-- an even sample of a net's machines however many it has: every n-th one, n doubles when the list is full
+local function sample_machine(job, id, e)
+  local r = job.refs[id]
+  if not r then r = {n = 0, every = 1, list = {}}; job.refs[id] = r end
+  if r.n % r.every == 0 and #r.list >= REFS * 2 then
+    local half = {}
+    for i = 1, #r.list, 2 do half[#half + 1] = r.list[i] end
+    r.list, r.every = half, r.every * 2
+  end
+  if r.n % r.every == 0 then r.list[#r.list + 1] = e end
+  r.n = r.n + 1
+end
+
+local function scan_gear(s, job, force, x, y)
+  local list = s.find_entities_filtered{area = chunk_area(x, y), type = GEAR_TYPES, force = force}
+  for _, e in ipairs(list) do
+    local t, id = e.type, e.electric_network_id
+    if IS_MACHINE[t] then
+      if id and job.nets[id] then sample_machine(job, id, e) end
+    else
+      -- a building on a chunk border is found from both chunks: it counts where its centre is
+      local pos = e.position
+      if math.floor(pos.x / 32) == x and math.floor(pos.y / 32) == y then
+        if t == "accumulator" then
+          job.acc[#job.acc + 1] = e
+          job.cap = job.cap + e.electric_buffer_size
+          if id then job.acc_net[id] = (job.acc_net[id] or 0) + 1 else job.iso = job.iso + 1 end
         end
+        if IS_SOURCE[t] and id then
+          local gens = job.gens[id] or {}
+          job.gens[id] = gens
+          if #gens < SOURCES then gens[#gens + 1] = e end
+          if t == "solar-panel" then job.solar = true end
+        end
+        if IS_BURNER[t] and #job.burners < BURNERS then job.burners[#job.burners + 1] = e end
       end
     end
   end
-  if job.ci <= #ch then return true end    -- the rest of the chunks go to the next sample
-  job.big = job.poles >= BIG_POLES or job.nn >= NETS_CAP
-  -- a base can be huge and have no poles: then the planet is big too
-  if not job.big and (job.full or not pe.big) then
-    local okt, total = pcall(s.count_entities_filtered, {force = force})
-    if okt and type(total) == "number" and total >= BIG_ENTITIES then job.big = true end
-  end
-  if job.full then
-    pe.pch, pe.pch_set, pe.pch_t = {}, {}, game.tick
-    local np = job.newp
-    job.newp = nil
-    for i = 1, #np, 2 do add_pchunk(pe, np[i], np[i + 1]) end
-  end
-  job.chunks, job.newp = nil, nil
+  return #list * 3
 end
 
-local function scan_gens(s, job, force)
-  -- sources of each net
-  local okp, srcs = pcall(s.find_entities_filtered, {type = SOURCE_TYPES, force = force, limit = 5000})
-  if okp then
-    for _, e in pairs(srcs) do
-      local ok, id = pcall(function() return e.electric_network_id end)
-      if ok and id then
-        local list = job.gens[id] or {}
-        job.gens[id] = list
-        if #list < SOURCES then list[#list + 1] = e end
-      end
-    end
+-- accumulators in a net where nobody consumes (or outside a net): nothing to power. Info, not an outage
+local function has_consumers(pole)
+  if not (pole and pole.valid) then return false end
+  for name in pairs(pole.electric_network_statistics.input_counts) do
+    local pr = prototypes.entity[name]
+    if not (pr and pr.type == "accumulator") then return true end
   end
+  return false
 end
 
-local function scan_refs(s, job, force)
-  -- machines to poll, evenly over the list (it is ordered by place)
-  local all = {}
-  for _, m in pairs(s.find_entities_filtered{type = CHECK_TYPES, force = force, limit = 600}) do
-    local ok, id = pcall(function() return m.electric_network_id end)
-    if ok and id and job.nets[id] then all[id] = all[id] or {}; table.insert(all[id], m) end
-  end
-  for id, list in pairs(all) do
+local function scan_finish(pe, job)
+  for id, n in pairs(job.acc_net) do if not has_consumers(job.nets[id]) then job.iso = job.iso + n end end
+  local refs, nr = {}, 0
+  for id, r in pairs(job.refs) do
+    local n = math.min(job.nn > 50 and 3 or REFS, #r.list)
     local pick = {}
-    local n = math.min(job.nn > 50 and 3 or REFS, #list)
-    for k = 1, n do pick[#pick + 1] = list[math.floor((k - 1) * #list / n) + 1] end
-    job.refs[id] = pick
+    for k = 1, n do pick[k] = r.list[math.floor((k - 1) * #r.list / n) + 1] end
+    refs[id] = pick
+    nr = nr + n
   end
-  -- nets whose machines were not among the first found: take machines near their pole
-  for id, pole in pairs(job.nets) do
-    if not job.refs[id] and pole.valid then
-      local okn, near = pcall(s.find_entities_filtered, {position = pole.position, radius = 20, type = CHECK_TYPES, force = force, limit = 12})
-      if okn then
-        local pick = {}
-        for _, m in ipairs(near) do
-          local okm, mid = pcall(function() return m.electric_network_id end)
-          if okm and mid == id then pick[#pick + 1] = m; if #pick >= (job.nn > 50 and 3 or REFS) then break end end
-        end
-        if #pick > 0 then job.refs[id] = pick end
-      end
-    end
-  end
-end
-
-local function scan_finish(s, pe, job, force)
-  -- reactors and boilers: which ran out of fuel
-  local burners = {}
-  local okf, fl = pcall(s.find_entities_filtered, {type = {"reactor", "boiler", "fusion-reactor", "burner-generator"}, force = force, limit = 400})
-  if not okf then okf, fl = pcall(s.find_entities_filtered, {type = {"reactor", "boiler", "burner-generator"}, force = force, limit = 400}) end
-  if okf then for _, e in pairs(fl) do burners[#burners + 1] = e end end
-  -- accumulators in a net where nobody consumes (or outside a net): nothing to power. Info, not an outage
-  local iso = 0
-  local has_cons = {}
-  for _, a in ipairs(job.acc) do
-    local isolated = true
-    local oka, aid = pcall(function() return a.electric_network_id end)
-    if oka and aid then
-      if has_cons[aid] == nil then
-        has_cons[aid] = false
-        local pole = job.nets[aid]
-        if pole and pole.valid then
-          local okc, has = pcall(function()
-            for name in pairs(pole.electric_network_statistics.input_counts) do
-              local pr = prototypes.entity[name]
-              if not (pr and pr.type == "accumulator") then return true end
-            end
-            return false
-          end)
-          has_cons[aid] = okc and has or false
-        end
-      end
-      if has_cons[aid] then isolated = false end
-    end
-    if isolated then iso = iso + 1 end
-  end
-  local nr = 0
-  for _, l in pairs(job.refs) do nr = nr + #l end
+  -- panels are not asked for a status: they have no fuel to run out of
+  local poll = {}
+  for _, list in pairs(job.gens) do for _, e in ipairs(list) do if e.valid and e.type ~= "solar-panel" then poll[#poll + 1] = e end end end
   pe.nrefs = nr
-  pe.nets, pe.refs, pe.acc, pe.gens, pe.burners, pe.acc_iso = job.nets, job.refs, job.acc, job.gens, burners, iso
+  pe.nets, pe.refs, pe.acc, pe.acc_cap, pe.gens, pe.gpoll, pe.solar = job.nets, refs, job.acc, job.cap, job.gens, poll, job.solar
+  pe.burners, pe.acc_iso, pe.bcache = job.burners, job.iso, nil
   pe.ever, pe.recent, pe.net_sum = {}, {}, {}
-  pe.refs_v = 2
+  pe.refs_v, pe.scan_v = 2, SCAN_V
+  if not pe.scanned then pe.urgent = true end       -- the first numbers should not wait
   pe.scanned = game.tick
-  pe.big = job.big or nil
-  pe.dirty, pe.refs_bad = nil, nil
+  pe.dirty, pe.refs_bad, pe.big = job.again, nil, nil
+  pe.cnt_t = {}                                     -- something was built: count sources again as well
   pe.scan_job = nil
 end
 
-local function scan(s, pe, sync)
+-- one step of the search, returns what is left of the budget; the search is over when pe.scan_job is nil
+local function scan_step(s, pe, units)
   local job = pe.scan_job
-  if not job then
-    job = {stage = 1, nets = {}, acc = {}, gens = {}, refs = {}}
-    pe.scan_job = job
-  end
+  if job.v ~= SCAN_V then scan_start(s, pe) return 0 end
   local force = game.forces.player
-  repeat
-    local st = job.stage
-    if st == 1 then
-      if scan_poles(s, pe, job, force) then return end
-    elseif st == 2 then
-      for _, a in pairs(s.find_entities_filtered{type = "accumulator", force = force, limit = 3000}) do job.acc[#job.acc + 1] = a end
-    elseif st == 3 then
-      scan_gens(s, job, force)
-    elseif st == 4 then
-      scan_refs(s, job, force)
+  while units > 0 do
+    local ch = job.stage == 1 and job.chunks or near_poles(pe)
+    if job.i > #ch then
+      if job.stage == 2 then scan_finish(pe, job) return units end
+      local found = job.newp
+      keep_biggest(job)
+      job.stage, job.i, job.chunks, job.newp = 2, 1, nil, nil
+      pe.pch, pe.pch_set, pe.pch_t = {}, {}, game.tick
+      for i = 1, #found, 2 do add_pchunk(pe, found[i], found[i + 1]) end
     else
-      scan_finish(s, pe, job, force)
-      return
+      local x, y = ch[job.i], ch[job.i + 1]
+      job.i = job.i + 2
+      units = units - CHUNK_COST - (job.stage == 1 and scan_poles or scan_gear)(s, job, force, x, y)
     end
-    job.stage = st + 1
-  until not sync or job.big
+  end
+  return units
 end
 
 -- "space" sun where the platform is now: a location has its own value (in percent), in flight between the route's start and end values
@@ -306,73 +319,40 @@ end
 local function sum(t) local n = 0; for _, v in pairs(t) do n = n + v end; return n end
 
 -- ---------------------------------------------------------------------------------------------- building counts
--- 1.1.13: how many sources and consumers of each name stand on a planet is counted in small steps over the chunks
--- with poles and the ring of chunks around them (a source or machine always stands within reach of a pole), all
--- wanted names in one pass. Before, every name was one count over the whole planet, which on a big base took tens
--- of milliseconds at once, every sample.
-local CJ_UNITS = 25          -- work of one step: a chunk costs 1, a found building 0.1
-local function count_chunks(pe)
-  local p = pe.pch or {}
-  if pe.cch and pe.cch_n == #p and pe.cch_t == pe.pch_t then return pe.cch end
-  local set, list = {}, {}
-  for i = 1, #p, 2 do
-    local x, y = p[i], p[i + 1]
-    for dx = -1, 1 do
-      for dy = -1, 1 do
-        local k = chunk_key(x + dx, y + dy)
-        if not set[k] then set[k] = true; list[#list + 1] = x + dx; list[#list + 1] = y + dy end
-      end
-    end
-  end
-  pe.cch, pe.cch_n, pe.cch_t = list, #p, pe.pch_t
-  pe.cch_v = (pe.cch_v or 0) + 1
-  return list
-end
-
+-- How many sources and consumers of each name stand on a planet, in the same chunks around the poles, all wanted names in one pass.
 -- want: {name = true when the qualities are needed}
 local function count_start(pe, want)
-  local names = {}
-  for n in pairs(want) do names[#names + 1] = n end
+  local names, q = {}, {}
+  for n, need_q in pairs(want) do names[#names + 1] = n; q[n] = need_q and true or false end
   if #names == 0 then return end
   table.sort(names)
-  local q = {}
-  for _, n in ipairs(names) do q[n] = want[n] and true or false end
-  count_chunks(pe)
+  near_poles(pe)
   pe.cjob = {names = names, q = q, i = 1, acc = {}, v = pe.cch_v}
 end
 
--- one step; true when the pass is over (the counts are then written)
-local function count_step(s, pe)
+-- one step, returns what is left of the budget; the counts are written when the pass is over and pe.cjob is nil
+local function count_step(s, pe, units)
   local job = pe.cjob
-  local ch = count_chunks(pe)
+  local ch = near_poles(pe)
   if job.v ~= pe.cch_v then job.i, job.acc, job.v = 1, {}, pe.cch_v end    -- the chunk list changed meanwhile: start over
   local force = game.forces.player
-  local units = CJ_UNITS
   while units > 0 and job.i <= #ch do
-    local x0, y0 = ch[job.i] * 32, ch[job.i + 1] * 32
+    local x, y = ch[job.i], ch[job.i + 1]
     job.i = job.i + 2
-    units = units - 1
-    local ok, list = pcall(s.find_entities_filtered, {area = {{x0, y0}, {x0 + 32, y0 + 32}}, name = job.names, force = force})
-    if ok then
-      for _, e in ipairs(list) do
-        units = units - 0.1
-        local pos = e.position
-        -- a building on a chunk border is found from both chunks: it counts where its centre is
-        if pos.x >= x0 and pos.x < x0 + 32 and pos.y >= y0 and pos.y < y0 + 32 then
-          local nm = e.name
-          local a = job.acc[nm]
-          if not a then a = {}; job.acc[nm] = a end
-          local qn = "normal"
-          if job.q[nm] then
-            local okq, qq = pcall(function() return e.quality.name end)
-            if okq and qq then qn = qq end
-          end
-          a[qn] = (a[qn] or 0) + 1
-        end
+    units = units - CHUNK_COST
+    for _, e in ipairs(s.find_entities_filtered{area = chunk_area(x, y), name = job.names, force = force}) do
+      units = units - 3
+      local pos = e.position
+      if math.floor(pos.x / 32) == x and math.floor(pos.y / 32) == y then
+        local nm = e.name
+        local a = job.acc[nm]
+        if not a then a = {}; job.acc[nm] = a end
+        local qn = job.q[nm] and e.quality.name or "normal"
+        a[qn] = (a[qn] or 0) + 1
       end
     end
   end
-  if job.i <= #ch then return false end
+  if job.i <= #ch then return 0 end
   pe.cnt, pe.cntq, pe.cnt_t = pe.cnt or {}, pe.cntq or {}, pe.cnt_t or {}
   for _, nm in ipairs(job.names) do
     local per = job.acc[nm] or {}
@@ -383,7 +363,7 @@ local function count_step(s, pe)
     pe.cnt_t[nm] = game.tick
   end
   pe.cjob = nil
-  return true
+  return units
 end
 
 -- "passport" of a building type: how much it gives and spends at best, with quality. Read from prototypes once
@@ -411,48 +391,11 @@ local function pass(name, quality)
   return p or nil
 end
 
-local QUALS = nil
-local function quality_names()
-  if not QUALS then
-    QUALS = {}
-    pcall(function()
-      for qn, q in pairs(prototypes.quality) do
-        local hidden = false
-        pcall(function() hidden = q.hidden end)
-        if not hidden then QUALS[#QUALS + 1] = qn end
-      end
-    end)
-    table.sort(QUALS)
-    if #QUALS == 0 then QUALS = {"normal"} end
-  end
-  return QUALS
-end
-
--- how many such buildings per quality: {quality = n}, the total, and how many game calls it took.
--- Counting costs time proportional to the number of buildings, so: one total count first, then only the qualities above normal
--- that are already unlocked (normal ones are what remains). need_q = false when only the total is needed
-local function count_q(s, name, need_q)
-  local force = game.forces.player
-  local calls = 1
-  local ok, total = pcall(s.count_entities_filtered, {name = name, force = force})
-  if not ok or type(total) ~= "number" or total <= 0 then return {}, 0, calls end
-  local per = {normal = total}
-  if need_q then
-    for _, qn in ipairs(quality_names()) do
-      local open = false
-      if qn ~= "normal" then
-        local oku, u = pcall(force.is_quality_unlocked, qn)
-        open = oku and u or false
-      end
-      if open then
-        calls = calls + 1
-        local okq, n = pcall(s.count_entities_filtered, {name = name, force = force, quality = qn})
-        if okq and type(n) == "number" and n > 0 then per[qn] = n; per.normal = per.normal - n end
-      end
-    end
-    if per.normal <= 0 then per.normal = nil end
-  end
-  return per, total, calls
+-- the same by a stored "name|quality" key
+local function pass_key(k)
+  local p = PASS[k]
+  if p == nil then return pass(string.match(k, "^(.*)|([^|]*)$")) end
+  return p or nil
 end
 
 -- maximum of sources of this name by quality; solar panels are multiplied by the surface multiplier
@@ -470,34 +413,32 @@ local function capacity_of(per, name, s)
 end
 
 -- how much energy is in the fuel of all burners (reactors, boilers): stock in the inventory and what is burning. Works with any fuel, modded too
-local function fuel_energy(list)
+local function fuel_of(e)
   local total = 0
-  for _, e in ipairs(list or {}) do
-    if e.valid then
-      pcall(function()
-        local inv = e.get_fuel_inventory()
-        if inv then
-          for _, c in ipairs(inv.get_contents()) do
-            local pr = prototypes.item[c.name]
-            if pr and pr.fuel_value then total = total + pr.fuel_value * c.count end
-          end
-        end
-        local b = e.burner
-        if b then total = total + (b.remaining_burning_fuel or 0) end
-      end)
+  local inv = e.get_fuel_inventory()
+  if inv then
+    for _, c in ipairs(inv.get_contents()) do
+      local pr = prototypes.item[c.name]
+      if pr and pr.fuel_value then total = total + pr.fuel_value * c.count end
     end
   end
-  return total
+  local b = e.burner
+  return b and total + (b.remaining_burning_fuel or 0) or total
 end
 U.shortage_kind = shortage_kind
-U.scan = scan
+U.scan_start = scan_start
+U.scan_step = scan_step
+U.SCAN_V = SCAN_V
 U.capacity_of = capacity_of
 U.sum = sum
-U.fuel_energy = fuel_energy
-U.count_q = count_q
+U.fuel_of = fuel_of
+U.BURNER_TYPES = BURNER_TYPES
 U.count_start = count_start
 U.count_step = count_step
 U.pass = pass
+U.pass_key = pass_key
 U.SOURCE_TYPES = SOURCE_TYPES
+U.GEAR_SET = set_of(GEAR_TYPES)
+U.IS_MACHINE = IS_MACHINE
 U.solar_factor = solar_factor
 U.plat_solar = plat_solar

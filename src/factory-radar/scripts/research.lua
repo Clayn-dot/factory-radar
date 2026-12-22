@@ -8,17 +8,6 @@ local INF = 4000000000
 
 local function is_infinite(tech) return tech.prototype.max_level and tech.prototype.max_level >= INF end
 
-function M.progress()
-  local done, total = 0, 0
-  for _, tech in pairs(game.forces.player.technologies) do
-    if tech.enabled and not tech.prototype.hidden and not is_infinite(tech) then
-      total = total + 1
-      if tech.researched then done = done + 1 end
-    end
-  end
-  return done, total
-end
-
 local function R()
   local r = C.D().research
   r.inf = r.inf or {}
@@ -30,6 +19,59 @@ local function R()
   return r
 end
 
+-- names of infinite and of ordinary visible technologies: from prototypes, so read once
+local INFINITE, FINITE, IS_FINITE = nil, nil, {}
+local function names()
+  if not INFINITE then
+    INFINITE, FINITE = {}, {}
+    for n, t in pairs(prototypes.technology) do
+      if t.max_level and t.max_level >= INF then
+        if not t.hidden then INFINITE[#INFINITE + 1] = n end
+      elseif not t.hidden then FINITE[#FINITE + 1] = n; IS_FINITE[n] = true end
+    end
+    table.sort(INFINITE); table.sort(FINITE)
+  end
+  return INFINITE, FINITE
+end
+
+-- Big modpacks have thousands of technologies, so they are counted in steps (every 5 minutes and after each research) and the
+-- result is kept. A finished research is added at once, the recount only catches what scripts of other mods change
+local TECH_STEP = 150
+function M.count_start() R().job = {i = 1, done = 0, total = 0} end
+function M.count_step(all)
+  local r = R()
+  local job = r.job
+  if not job then return false end
+  local _, list = names()
+  local techs = game.forces.player.technologies
+  local last = all and #list or math.min(#list, job.i + TECH_STEP - 1)
+  for i = job.i, last do
+    local tech = techs[list[i]]
+    if tech and tech.enabled then
+      job.total = job.total + 1
+      if tech.researched then job.done = job.done + 1 end
+    end
+  end
+  job.i = last + 1
+  if job.i <= #list then return false end
+  r.count, r.job = {job.done, job.total}, nil
+  return true
+end
+function M.progress()
+  local r = R()
+  if not r.count then M.count_start(); M.count_step(true) end
+  return r.count[1], r.count[2]
+end
+local function count_change(tech, by)
+  local r = R()
+  names()
+  if r.count and IS_FINITE[tech.name] and tech.enabled then r.count[1] = math.max(0, math.min(r.count[2], r.count[1] + by)) end
+  M.count_start()
+end
+function M.on_research_reversed(e)
+  if e.research and e.research.valid and e.research.force.name == "player" then count_change(e.research, -1) end
+end
+
 -- how many levels of this infinite technology are researched (worker-robots-speed-7 starts at level 7)
 local function completed_level(tech)
   -- tech.level is the level being researched now
@@ -38,8 +80,11 @@ end
 
 function M.init()
   local r = R()
-  for name, tech in pairs(game.forces.player.technologies) do
-    if is_infinite(tech) and not r.inf[name] then
+  r.count, r.job = nil, nil
+  local techs = game.forces.player.technologies
+  for _, name in ipairs((names())) do
+    local tech = techs[name]
+    if tech and not r.inf[name] then
       r.inf[name] = {seen = completed_level(tech), total = 0, shift = 0, packs = {}, packs_shift = {}}
     end
   end
@@ -96,6 +141,7 @@ function M.on_research_started() end
 function M.on_research_finished(e)
   local tech = e.research
   if not (tech and tech.valid) or tech.force.name ~= "player" then return end
+  if tech.researched then count_change(tech, 1) end
   -- rocket silo or space platform: space tabs open
   for _, name in ipairs(C.space_techs()) do
     if tech.name == name and C.hooks.space_unlocked then
@@ -146,7 +192,15 @@ local function produced()
   return tot, where
 end
 
--- once a minute; silent = the first run after install (what already happened is marked "before install")
+-- a minute round: the packs of every surface are asked one surface per call, then milestones are checked
+function M.science_start() SCI.renew_start() end
+function M.science_step()
+  if not SCI.renew_step() then return end
+  M.science_tick(false)
+  C.team_check("spm", M.spm(), false)
+end
+
+-- silent = the first run after install (what already happened is marked "before install")
 function M.science_tick(silent)
   local r = R()
   r.ms = r.ms or {}
@@ -187,7 +241,6 @@ end
 -- and platform: statistics input = made, output = spent (by labs). where = where the most is spent
 function M.consumption()
   local out = {}
-  local idx = defines.flow_precision_index.ten_minutes
   local now = game.tick
   -- spent by labs over 10 minutes, per minute
   local spent, oldest = {}, now
@@ -199,15 +252,13 @@ function M.consumption()
     end
   end
   local minutes = math.min(10, math.max(1, (now - (oldest - 3600)) / 3600))
-  -- each surface is asked once, and only for packs it ever made: modded games have a hundred kinds of science
   local made, best = {}, {}
   for _, s in pairs(game.surfaces) do
     local plat = s.valid and s.platform
     local key = plat and plat.name or C.loc(s)
     if key then
-      local counts, stats = SCI.counts(s)
-      for name in pairs(counts) do
-        local m = SCI.is_pack(name) and SCI.rate(stats, name, idx) or 0
+      for name, m in pairs(SCI.rates(s)) do
+        if not SCI.is_pack(name) then m = 0 end
         made[name] = (made[name] or 0) + m
         if m > (best[name] and best[name].m or 0) then best[name] = {m = m, where = key, plat = plat and true or false} end
       end
@@ -244,8 +295,10 @@ end
 function M.infinite_rows()
   local r = R()
   local rows = {}
-  for name, tech in pairs(game.forces.player.technologies) do
-    if is_infinite(tech) and tech.enabled and not tech.prototype.hidden then
+  local techs = game.forces.player.technologies
+  for _, name in ipairs((names())) do
+    local tech = techs[name]
+    if tech and tech.enabled then
       local st = r.inf[name] or {total = 0, shift = 0, packs = {}, packs_shift = {}}
       if completed_level(tech) > 0 or st.total > 0 then
         rows[#rows + 1] = {tech = tech, level = tech.level - 1, total = st.total, shift = st.shift, packs = st.packs,

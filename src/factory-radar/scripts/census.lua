@@ -7,7 +7,7 @@ local C = require("scripts.core")
 local ST = require("scripts.stats")
 local M = {}
 
-local BUDGET = 1500      -- buildings per step (a step every 2 ticks)
+local BUDGET = 200       -- buildings per step (a step every 2 ticks)
 local EMPTY = 5          -- an empty chunk costs something too
 
 local function S()
@@ -58,7 +58,7 @@ function M.step()
     if not (s and s.valid) then return end
     local chunks = {}
     for ch in s.get_chunks() do chunks[#chunks + 1] = ch.x; chunks[#chunks + 1] = ch.y end
-    c.cur = {key = key, i = 1, chunks = chunks, counts = {}}
+    c.cur = {key = key, i = 1, chunks = chunks, counts = {}, seen = {}}
     return
   end
   local cur = c.cur
@@ -73,13 +73,12 @@ function M.step()
     cur.i = cur.i + 2
     local ok, list = pcall(s.find_entities_filtered, {area = {{x * 32, y * 32}, {x * 32 + 32, y * 32 + 32}}, force = force})
     budget = budget - EMPTY
+    if cur.seen then cur.seen[x .. "," .. y] = true end
     if ok then
       for _, e in ipairs(list) do
         budget = budget - 1
-        if e.valid and not skip[e.type] then
-          local u = e.last_user
-          if u and u.valid then cur.counts[u.name] = (cur.counts[u.name] or 0) + 1 end
-        end
+        local u = not skip[e.type] and e.last_user or nil
+        if u then cur.counts[u.name] = (cur.counts[u.name] or 0) + 1 end
       end
     end
   end

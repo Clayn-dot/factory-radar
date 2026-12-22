@@ -10,7 +10,6 @@ local HIST = 180                -- a sample about every 20 s, so an hour of hist
 local LONG = 288                -- and 5 minute averages for a day
 local SAMPLE_GAP = 1200         -- ticks between two samples of a planet with a net
 local REDISCOVER = 60 * 3600    -- ticks between net searches
-local COUNT_CALLS = 1           -- count calls per planet sample (each costs time proportional to the number of buildings)
 local COUNT_EVERY = 30 * 3600   -- ticks a count of one name is considered fresh
 local CHECK_TYPES = {"assembling-machine", "furnace", "lab", "mining-drill"}
 local MIN_EVENT = 600           -- "no power" is written when it lasts 10 s (shorter is ignored)
@@ -104,8 +103,9 @@ local function commit(pe, key, s, kind)
   local now = game.tick
   local pending = pe.pending
   pe.pending = nil
-  -- fresh numbers for the causes
-  if s then M.sample(s) end
+  -- fresh numbers for the causes: usually the sample asked for when the outage began is ready
+  local h1 = pe.hist[#pe.hist]
+  if s and not (h1 and h1.tick >= pending.tick) then M.sample(s) end
   local an = M.analyze({h = pe.hist[#pe.hist], hist = pe.hist, long = pe.long, cur = kind, cur_known = true, s = s})
   local log = LOG()
   local again = nil
@@ -147,7 +147,7 @@ local function track(pe, key, s, kind, frac)
       open.share = math.max(open.share or 0, frac or 0)
       if kind == "none" then open.kind = "none" end
     else
-      if not pe.pending then pe.pending = {tick = now, kind = kind, share = frac or 0}
+      if not pe.pending then pe.pending = {tick = now, kind = kind, share = frac or 0}; pe.urgent = true
       else
         if kind == "none" then pe.pending.kind = "none" end
         pe.pending.share = math.max(pe.pending.share or 0, frac or 0)
@@ -185,7 +185,6 @@ function M.trouble_since(tick)
 end
 U.CHECK_TYPES = CHECK_TYPES
 U.LONG = LONG
-U.COUNT_CALLS = COUNT_CALLS
 U.HIST = HIST
 U.REDISCOVER = REDISCOVER
 U.open_entry = open_entry

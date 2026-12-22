@@ -78,6 +78,12 @@ local function built_by(p, ent)
     if key then
       d.pbuilt[key] = d.pbuilt[key] or {}
       d.pbuilt[key][p.name] = (d.pbuilt[key][p.name] or 0) + 1
+      -- a building count is going on and has passed this chunk: it will not see this building
+      local cur = d.census and d.census.cur
+      if cur and cur.key == key and cur.seen then
+        local pos = ent.position
+        if cur.seen[math.floor(pos.x / 32) .. "," .. math.floor(pos.y / 32)] then cur.counts[p.name] = (cur.counts[p.name] or 0) + 1 end
+      end
       d.pbuilt_shift = d.pbuilt_shift or {}
       d.pbuilt_shift[key] = d.pbuilt_shift[key] or {}
       d.pbuilt_shift[key][p.name] = (d.pbuilt_shift[key][p.name] or 0) + 1
@@ -174,9 +180,11 @@ function M.on_entity_died(e)
   if not (ent and ent.valid) then return end
   local d = C.D()
   if ent.unit_number and d.decon[ent.unit_number] then d.decon[ent.unit_number] = nil end
-  if ent.type == "asteroid" or ent.type == "space-platform-hub" then PF.on_died(e, ent) end
+  local kind = ent.type
+  if kind == "asteroid" then PF.on_died(e, ent) return end      -- hundreds a minute above every platform
+  if kind == "space-platform-hub" then PF.on_died(e, ent) end
   if CB.is_enemy_force(ent.force) then
-    if not ENEMY_KILL_TYPES[ent.type] then return end
+    if not ENEMY_KILL_TYPES[kind] then return end
     -- some mods use "enemy" units as mining tokens; they are not real enemies
     if string.find(ent.name, "data-collector", 1, true) == 1 then return end
     local p = CB.on_enemy_died(e, ent)

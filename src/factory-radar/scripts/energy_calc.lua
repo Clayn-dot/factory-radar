@@ -78,6 +78,7 @@ end
 -- does the planet live on lightning (lightning rods among sources in the last hour)?
 function M.storm(hist)
   for _, smp in ipairs(hist or {}) do
+    if smp.storm then return true end
     for name in pairs(smp.by_prod or {}) do
       local pr = prototypes.entity[name]
       if pr and pr.type == "lightning-attractor" then return true end

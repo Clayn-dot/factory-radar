@@ -2,13 +2,8 @@
 local C = require("scripts.core")
 local U = require("scripts.energy_log")
 local M = U.M
-local HIST, LOG, LOG_MAX, MERGE_GAP, SOURCE_TYPES, close_entry, open_entry = U.HIST, U.LOG, U.LOG_MAX, U.MERGE_GAP, U.SOURCE_TYPES, U.close_entry, U.open_entry
-local function fuel_energy(...) return U.fuel_energy(...) end
-local function pass(...) return U.pass(...) end
-local function plat_solar(...) return U.plat_solar(...) end
-local function push_long(...) return U.push_long(...) end
-local function slope(...) return U.slope(...) end
-local function solar_factor(...) return U.solar_factor(...) end
+local HIST, LOG, LOG_MAX, MERGE_GAP, close_entry, open_entry = U.HIST, U.LOG, U.LOG_MAX, U.MERGE_GAP, U.close_entry, U.open_entry
+local plat_solar, push_long, slope, solar_factor = U.plat_solar, U.push_long, U.slope, U.solar_factor
 
 ---------------------------------------------------------------- space platforms
 -- A platform has its own small net: solar panels, accumulators, machines. Measured about every 20 s (two bad checks in a row make
@@ -68,64 +63,98 @@ local function plat_track(pe, key, kind, why, h)
   end
 end
 
-local function source_power(s, pl, srcs, pe)
-  local sfac = {}
-  local function sf(prop) prop = prop or "solar-power"; if not sfac[prop] then sfac[prop] = solar_factor(s, prop) end; return sfac[prop] end
-  local maxp = 0
+-- Buildings of a platform with everything that does not change between samples. Made anew after the platform built something,
+-- when a building is gone, and every 10 minutes. Names and qualities of a big platform are read over several steps
+local EQ_EVERY = 10 * 3600
+local function buildings(s, pe, fresh_job)
+  local eq = pe.eq
+  if eq and not (fresh_job and (pe.eq_old or game.tick - eq.tick >= EQ_EVERY)) then return eq end
+  local force = game.forces.player
+  local function find(types) return s.find_entities_filtered{type = types, force = force} end
+  -- poles are not needed on a platform: all electric buildings are in one net, and a net with no pole has no statistics
+  eq = {tick = game.tick, acc = find("accumulator"), cap = 0, src = find(U.SOURCE_TYPES), power = {}, cons = find(PCONS), kind = {},
+    burners = find(U.BURNER_TYPES), todo = 1}
+  pe.eq, pe.eq_old = eq, nil
+  return eq
+end
+local function read_kinds(eq, units)
+  local na, ns, nc = #eq.acc, #eq.src, #eq.cons
+  while units > 0 and eq.todo <= na + ns + nc do
+    local i = eq.todo
+    eq.todo = i + 1
+    units = units - 2
+    if i <= na then eq.cap = eq.cap + eq.acc[i].electric_buffer_size
+    elseif i <= na + ns then
+      local e = eq.src[i - na]
+      local k = e.name .. "|" .. e.quality.name
+      eq.power[k] = (eq.power[k] or 0) + 1
+    else
+      local e = eq.cons[i - na - ns]
+      eq.kind[i - na - ns] = e.name .. "|" .. e.quality.name
+    end
+  end
+  if eq.todo > na + ns + nc then eq.todo = nil end
+  return units
+end
+
+-- what the sources can give: each has its own quality, solar panels get the "space" sun where the platform is now
+local function source_power(s, pl, pe, power)
   local space_sun = plat_solar(pl)
   pe.sun = space_sun
-  local non_solar = 0
-  for _, e in ipairs(srcs) do
-    if e.valid then
-      local q = "normal"
-      pcall(function() q = e.quality.name end)
-      local p = pass(e.name, q)
-      if p and p.maxp > 0 then
-        local k = 1
-        if p.type == "solar-panel" then
-          if p.prop and p.prop ~= "solar-power" then k = sf(p.prop) else k = space_sun or sf(p.prop) end
-        end
-        maxp = maxp + p.maxp * k
-        if p.type ~= "solar-panel" then non_solar = non_solar + 1 end
-      end
+  local maxp, non_solar = 0, 0
+  for k, n in pairs(power) do
+    local p = U.pass_key(k)
+    if p and p.maxp > 0 then
+      local sun = 1
+      if p.type ~= "solar-panel" then non_solar = non_solar + n
+      elseif p.prop and p.prop ~= "solar-power" then sun = solar_factor(s, p.prop)
+      else sun = space_sun or solar_factor(s, p.prop) end
+      maxp = maxp + p.maxp * sun * n
     end
   end
   return maxp, non_solar
 end
 
-local function consumption_est(cons, st)
-  local maxc, use = 0, 0
-  local good, n_none, n_low = 0, 0, 0
-  for _, e in ipairs(cons) do
-    if e.valid then
-      local q = "normal"
-      pcall(function() q = e.quality.name end)
-      local p = pass(e.name, q)
-      local okst, status = pcall(function() return e.status end)
-      local active = (not okst) or status == nil or status == st.working or status == st.low_power or status == st.no_power or status == st.normal
-      if p then
-        if active then maxc = maxc + p.maxc; use = use + p.maxc else use = use + (p.drain or p.maxc / 30) end
-      end
-      if PCHECK[e.type] and okst then
-        good = good + 1
-        if status == st.no_power then n_none = n_none + 1 elseif status == st.low_power then n_low = n_low + 1 end
+-- consumption is estimated from machine states: a working one draws the maximum, an idle one only its idle draw
+local function read_status(job, eq, units)
+  local st = defines.entity_status
+  while units > 0 and job.i <= #eq.cons do
+    local i = job.i
+    local status, p = eq.cons[i].status, U.pass_key(eq.kind[i])
+    job.i = i + 1
+    units = units - 1
+    if p then
+      local active = status == nil or status == st.working or status == st.low_power or status == st.no_power or status == st.normal
+      if active then job.maxc = job.maxc + p.maxc; job.use = job.use + p.maxc else job.use = job.use + (p.drain or p.maxc / 30) end
+      if PCHECK[p.type] then
+        job.good = job.good + 1
+        if status == st.no_power then job.n_none = job.n_none + 1 elseif status == st.low_power then job.n_low = job.n_low + 1 end
       end
     end
   end
-  local kind_hint = (good > 0 and (n_none + n_low) >= 1 and (n_none + n_low) * 4 >= good) or false
-  return maxc, use, good, n_none, n_low, kind_hint
+  return units
 end
 
-local function burner_miss(burners, st)
-  local fuel_n, fuel_miss = 0, 0
-  for _, e in ipairs(burners) do
-    if e.valid then
-      fuel_n = fuel_n + 1
-      local okb, stb = pcall(function() return e.status end)
-      if okb and stb == st.no_fuel then fuel_miss = fuel_miss + 1 end
+-- accumulators, then sources (only that they still stand), then burners
+local function read_rest(job, eq, units)
+  local st = defines.entity_status
+  local na, ns = #eq.acc, #eq.src
+  while units > 0 and job.r <= na + ns + #eq.burners do
+    local i = job.r
+    job.r = i + 1
+    units = units - 1
+    if i <= na then job.stored = job.stored + eq.acc[i].energy
+    elseif i <= na + ns then
+      if not eq.src[i - na].valid then error("gone", 0) end
+    else
+      local e = eq.burners[i - na - ns]
+      job.fuel_n = job.fuel_n + 1
+      if e.status == st.no_fuel then job.fuel_miss = job.fuel_miss + 1 end
+      job.fuel = job.fuel + U.fuel_of(e)
+      units = units - 5
     end
   end
-  return fuel_n, fuel_miss
+  return units
 end
 
 local function plat_state(c)
@@ -160,43 +189,14 @@ local function plat_state(c)
   return reasons, score, notes, log_kind, share
 end
 
-function M.sample_platform(pl)
-  local s = pl.surface
-  if not (s and s.valid) then return end
-  local pd = M.plat_data()
-  local pe = pd[pl.index]
-  if not pe then pe = {}; pd[pl.index] = pe end
-  pe.hist = pe.hist or {}
+local function plat_finish(s, pl, pe, eq, job)
   local key = "pf" .. pl.index
-  pe.name, pe.tick = pl.name, game.tick
-  local force = game.forces.player
-  local function find(f) local ok, r = pcall(s.find_entities_filtered, f); return ok and r or {} end
-  -- poles are not needed on a platform: all electric buildings are in one net, and a net with no pole has no statistics
-  local accs = find{type = "accumulator", force = force}
-  local srcs = find{type = SOURCE_TYPES, force = force}
-  local cons = find{type = PCONS, force = force}
-  local burners = find{type = {"reactor", "boiler", "fusion-reactor", "burner-generator"}, force = force}
-  if #accs == 0 and #srcs == 0 and #cons == 0 then
-    pe.empty, pe.h, pe.reasons, pe.score, pe.cur, pe.notes = true, nil, nil, 0, nil, nil
-    plat_track(pe, key, nil, nil, {})
-    return
-  end
-  pe.empty = nil
   local now = game.tick
-  local st = defines.entity_status
-  -- charge
-  local stored, cap = 0, 0
-  for _, a in ipairs(accs) do
-    if a.valid then stored = stored + a.energy; cap = cap + a.electric_buffer_size end
-  end
-  -- what the sources can give: each has its own quality, solar panels get the "space" sun where the platform is now
-  local maxp, non_solar = source_power(s, pl, srcs, pe)
-  -- consumption is estimated from machine states: a working one draws the maximum, an idle one only its idle draw
-  local maxc, use, good, n_none, n_low, kind_hint = consumption_est(cons, st)
-  -- fuel of reactors and boilers, if any
-  local fuel_n, fuel_miss = burner_miss(burners, st)
+  local maxp, non_solar = source_power(s, pl, pe, eq.power)
+  local stored, cap, use, good, n_none, n_low = job.stored, eq.cap, job.use, job.good, job.n_none, job.n_low
+  local kind_hint = good > 0 and (n_none + n_low) >= 1 and (n_none + n_low) * 4 >= good
   -- history: an hour in 20 second steps, a day in 5 minute steps. Output is estimated from the charge: what is spent plus what goes into accumulators
-  local entry = {tick = now, cons = use, stored = stored, cap = cap, fuel = fuel_energy(burners), prod = use}
+  local entry = {tick = now, cons = use, stored = stored, cap = cap, fuel = job.fuel, prod = use}
   table.insert(pe.hist, entry)
   while #pe.hist > HIST do table.remove(pe.hist, 1) end
   local ssl = slope(pe.hist, "stored", 12)
@@ -214,12 +214,57 @@ function M.sample_platform(pl)
   entry.cons, entry.prod = use, prod_w
   push_long(pe, now, prod_w, use, stored)
   -- state: red only on facts, yellow on stock and trend
-  local reasons, score, notes, log_kind, share = plat_state({pe = pe, srcs = srcs, cons = cons, stored = stored, cap = cap,
-    maxp = maxp, use = use, fill = fill, ssl = ssl, fuel_n = fuel_n, fuel_miss = fuel_miss, good = good, n_none = n_none, n_low = n_low})
-  pe.h = {prod = prod_w, cons = use, capw = maxp, maxc = maxc, stored = stored, cap = cap, acc_n = #accs,
-    acc_in = (ssl and ssl > 0) and ssl or 0, acc_out = (ssl and ssl < 0) and -ssl or 0, src_n = #srcs, short = log_kind, share = share, est = true}
+  local reasons, score, notes, log_kind, share = plat_state({pe = pe, srcs = eq.src, cons = eq.cons, stored = stored, cap = cap,
+    maxp = maxp, use = use, fill = fill, ssl = ssl, fuel_n = job.fuel_n, fuel_miss = job.fuel_miss, good = good, n_none = n_none, n_low = n_low})
+  pe.h = {prod = prod_w, cons = use, capw = maxp, maxc = job.maxc, stored = stored, cap = cap, acc_n = #eq.acc,
+    acc_in = (ssl and ssl > 0) and ssl or 0, acc_out = (ssl and ssl < 0) and -ssl or 0, src_n = #eq.src, short = log_kind, share = share, est = true}
   pe.reasons, pe.score, pe.cur, pe.notes = reasons, score, log_kind, notes
   plat_track(pe, key, log_kind, reasons, pe.h)
+end
+
+-- one step of a platform sample: units left, true when it is over. A building that is gone gives an error on reading:
+-- then the list is made anew and the sample starts over (once)
+function M.plat_step(pl, job, units)
+  local s = pl.surface
+  local pd = M.plat_data()
+  local pe = pd[pl.index]
+  if not pe then pe = {}; pd[pl.index] = pe end
+  pe.hist = pe.hist or {}
+  pe.name, pe.tick = pl.name, game.tick
+  local eq = buildings(s, pe, job.good == nil)
+  if not job.good or job.made ~= eq.tick then
+    job.i, job.made, job.use, job.maxc, job.good, job.n_none, job.n_low = 1, eq.tick, 0, 0, 0, 0, 0
+    job.r, job.stored, job.fuel, job.fuel_n, job.fuel_miss = 1, 0, 0, 0, 0
+  end
+  if #eq.acc == 0 and #eq.src == 0 and #eq.cons == 0 then
+    pe.empty, pe.h, pe.reasons, pe.score, pe.cur, pe.notes = true, nil, nil, 0, nil, nil
+    plat_track(pe, "pf" .. pl.index, nil, nil, {})
+    return units, true
+  end
+  pe.empty = nil
+  local ok, left = true, units
+  if eq.todo then
+    ok, left = pcall(read_kinds, eq, units)
+    if ok and eq.todo then return left, false end
+  end
+  if ok then ok, left = pcall(read_status, job, eq, left) end
+  if ok and job.i <= #eq.cons then return left, false end
+  if ok then ok, left = pcall(read_rest, job, eq, left) end
+  if ok and job.r <= #eq.acc + #eq.src + #eq.burners then return left, false end
+  if ok then
+    plat_finish(s, pl, pe, eq, job)
+    return left, true
+  end
+  pe.eq = nil
+  if job.again then error(left, 0) end      -- not a missing building then: let the worker log it
+  job.again, job.good = true, nil
+  return 0, false
+end
+
+function M.sample_platform(pl)
+  if not (pl.surface and pl.surface.valid) then return end
+  local job, done = {}, false
+  while not done do _, done = M.plat_step(pl, job, math.huge) end
 end
 
 -- platforms for the window: worst first

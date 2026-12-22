@@ -1,4 +1,42 @@
 ---------------------------------------------------------------------------------------------------
+Version: 1.1.14
+Date: 2026-12-23
+  Bugfixes:
+    - Plain items that some laboratories accept (gears, plates, fish) are no longer announced and counted as science packs.
+      Old records are cleaned up on update.
+    - Fixed a startup crash together with mods that change what a nuclear explosion does to cliffs.
+    - Power window: the charge of accumulators is right on bases with more than 3000 of them, before the rest was not counted.
+    - Power window: with more than 150 separate networks on a planet the biggest ones are shown, not the first ones found.
+    - Buildings placed while the "who built how much" count is running are no longer lost from it.
+  Optimizations:
+    - Made for megabases and big modpacks: power, science, research and platforms are now measured in small steps.
+      In a test world with 137 000 buildings the heaviest tick asks the game about 25 times less than before,
+      and every planet is still measured every 20 seconds.
+    - Burning or clearing a forest no longer costs the mod anything.
+---------------------------------------------------------------------------------------------------
+Version: 1.1.13
+Date: 2026-12-16
+  Optimizations:
+    - Power window: how many sources and consumers stand on a planet is counted in small steps (about every
+      0.2 s a few dozen chunks around the poles), all names in one pass. Before, each name was one count over
+      the whole planet at once, which on a big base took tens of milliseconds and showed as a periodic hitch.
+    - Source counts now always include qualities (on big planets too), so the maximum power is more exact.
+---------------------------------------------------------------------------------------------------
+Version: 1.0.13
+Date: 2026-12-23
+  Bugfixes:
+    - Plain items that some laboratories accept (gears, plates, fish) are no longer announced and counted as science packs.
+      Old records are cleaned up on update.
+    - Fixed a startup crash together with mods that change what a nuclear explosion does to cliffs.
+    - Power window: the charge of accumulators is right on bases with more than 3000 of them, before the rest was not counted.
+    - Power window: with more than 150 separate networks on a planet the biggest ones are shown, not the first ones found.
+    - Buildings placed while the "who built how much" count is running are no longer lost from it.
+  Optimizations:
+    - Made for megabases and big modpacks: power, science, research and platforms are now measured in small steps.
+      In a test world with 137 000 buildings the heaviest tick asks the game about 25 times less than before,
+      and every planet is still measured every 20 seconds.
+    - Burning or clearing a forest no longer costs the mod anything.
+---------------------------------------------------------------------------------------------------
 Version: 1.1.12
 Date: 2026-11-15
   Changes:

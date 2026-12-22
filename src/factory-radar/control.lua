@@ -3,6 +3,7 @@ local C = require("scripts.core")
 local ST = require("scripts.stats")
 local P = require("scripts.planets")
 local RS = require("scripts.research")
+local SCI = require("scripts.science")
 local AFK = require("scripts.afk")
 local SH = require("scripts.shift")
 local G = require("scripts.gui")
@@ -76,6 +77,7 @@ local function setup()
   -- quiet recheck on every load: granted packs and planet discovery
   C.D().planets_marked = true
   C.D().cache = nil
+  SCI.renew_all()
   if P.rebase_science() then RS.science_tick(true) end
   P.check_all(true)
   if C.space_unlocked() then C.mark_start_crew() end
@@ -93,6 +95,7 @@ local function setup()
   for _, p in pairs(game.players) do G.ensure_button(p) end
   TG.apply_all()
   for _, p in pairs(game.connected_players) do greet(p) end
+  EN.prepare()
 end
 
 -- for external tools (screenshot mod): open the window on a given tab.
@@ -110,9 +113,17 @@ remote.add_interface(script.mod_name or "factory-radar", {
 script.on_init(C.safe(setup))
 script.on_configuration_changed(C.safe(setup))
 
-script.on_event(defines.events.on_built_entity, C.safe(function(e) ST.on_built(e); EN.on_built(e.entity) end))
+script.on_event(defines.events.on_built_entity, C.safe(function(e) ST.on_built(e); EN.on_built(e.entity); P.on_built(e.entity) end))
 script.on_event(defines.events.on_player_mined_entity, C.safe(ST.on_mined))
-script.on_event(defines.events.on_entity_died, C.safe(ST.on_entity_died))
+-- the game itself drops what is never counted: a forest marked for clearing or burning is thousands of events
+local function not_types(list)
+  local out = {}
+  for _, t in ipairs(list) do out[#out + 1] = {filter = "type", type = t, invert = true, mode = "and"} end
+  return out
+end
+local NATURE = not_types({"tree", "simple-entity", "cliff", "fish"})
+script.on_event(defines.events.on_entity_died, C.safe(ST.on_entity_died),
+  not_types({"tree", "simple-entity", "cliff", "fish", "combat-robot", "construction-robot", "logistic-robot", "land-mine", "character"}))
 script.on_event(defines.events.on_player_crafted_item, C.safe(ST.on_crafted))
 script.on_event(defines.events.on_player_died, C.safe(function(e) RU.on_died(e); ST.on_player_died(e) end))
 script.on_event(defines.events.on_player_changed_surface, C.safe(ST.on_changed_surface))
@@ -132,12 +143,14 @@ script.on_event(defines.events.on_gui_checked_state_changed, C.safe(G.on_checked
 script.on_event(defines.events.on_gui_selection_state_changed, C.safe(G.on_selection))
 script.on_event(defines.events.on_gui_text_changed, C.safe(G.on_text))
 script.on_event(defines.events.on_gui_elem_changed, C.safe(G.on_elem))
-script.on_event(defines.events.on_robot_built_entity, C.safe(function(e) ST.on_robot_built(e); EN.on_built(e.entity) end))
-script.on_event(defines.events.on_robot_mined_entity, C.safe(ST.on_robot_mined))
-script.on_event(defines.events.on_marked_for_deconstruction, C.safe(ST.on_marked))
-script.on_event(defines.events.on_cancelled_deconstruction, C.safe(ST.on_unmarked))
+script.on_event(defines.events.on_robot_built_entity, C.safe(function(e) ST.on_robot_built(e); EN.on_built(e.entity); P.on_built(e.entity) end))
+script.on_event(defines.events.on_space_platform_built_entity, C.safe(EN.on_platform_built))
+script.on_event(defines.events.on_robot_mined_entity, C.safe(ST.on_robot_mined), NATURE)
+script.on_event(defines.events.on_marked_for_deconstruction, C.safe(ST.on_marked), NATURE)
+script.on_event(defines.events.on_cancelled_deconstruction, C.safe(ST.on_unmarked), NATURE)
 script.on_event(defines.events.on_object_destroyed, C.safe(ST.on_destroyed))
 script.on_event(defines.events.on_research_started, C.safe(RS.on_research_started))
+script.on_event(defines.events.on_research_reversed, C.safe(RS.on_research_reversed))
 script.on_event(defines.events.on_space_platform_changed_state, C.safe(PF.on_state))
 script.on_event({defines.events.on_force_created, defines.events.on_force_cease_fire_changed,
   defines.events.on_force_friends_changed, defines.events.on_forces_merged, defines.events.on_player_changed_force},
@@ -161,22 +174,24 @@ script.on_nth_tick(211, C.safe(function()
 end))
 -- scan plain containers for the item search, one planet at a time (does nothing until a search is on)
 script.on_nth_tick(7, C.safe(G.scan_tick))
-script.on_nth_tick(13, C.safe(EN.count_tick))     -- building counts of the power window, a small step at a time
-script.on_nth_tick(43, C.safe(P.check_step))       -- planet check, one planet per call after check_start
-script.on_nth_tick(31, C.safe(EN.sample_due))      -- one planet per call, each planet with a grid about every 20 s
-script.on_nth_tick(2, C.safe(CEN.step))           -- building count step, does nothing while it is not running
+-- planets, packs of surfaces and technologies are gone through a bit per call after the *_start calls below
+script.on_nth_tick(43, C.safe(function() P.check_step(); RS.science_step(); RS.count_step() end))
+script.on_nth_tick(31, C.safe(EN.sample_due))      -- queues a planet and a platform, each is measured about every 20 s
+-- small steps of the building count and of power sampling, both do nothing without work
+script.on_nth_tick(2, C.safe(function() CEN.step(); EN.step() end))
+script.on_nth_tick(10, C.safe(EN.fast))
 script.on_nth_tick(6, C.safe(AFK.animate))
-script.on_nth_tick(60, C.safe(function() EN.fast(); G.autorefresh(); RU.tick() end))
+script.on_nth_tick(60, C.safe(function() G.autorefresh(); RU.tick() end))
 script.on_nth_tick(3600, C.safe(function()
   RS.sample()
   ST.minute()
   SH.tick()
-  RS.science_tick(false)
-  C.team_check("spm", RS.spm(), false)
+  RS.science_start()
 end))
 script.on_nth_tick(18011, C.safe(function()
   CB.reset_cache()
   P.check_start()
+  RS.count_start()
   local rd, rt = RS.progress()
   if rt > 0 then C.team_check("research", math.floor(rd / rt * 100), false) end
 end))
