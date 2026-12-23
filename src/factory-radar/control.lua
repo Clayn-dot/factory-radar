@@ -175,7 +175,10 @@ end))
 -- scan plain containers for the item search, one planet at a time (does nothing until a search is on)
 script.on_nth_tick(7, C.safe(G.scan_tick))
 -- planets, packs of surfaces and technologies are gone through a bit per call after the *_start calls below
-script.on_nth_tick(43, C.safe(function() P.check_step(); RS.science_step(); RS.count_step() end))
+script.on_nth_tick(43, C.safe(function()
+  if not C.D().sci_rule then setup() end      -- a new build under the same version number raises no configuration event
+  P.check_step(); RS.science_step(); RS.count_step()
+end))
 script.on_nth_tick(31, C.safe(EN.sample_due))      -- queues a planet and a platform, each is measured about every 20 s
 -- small steps of the building count and of power sampling, both do nothing without work
 script.on_nth_tick(2, C.safe(function() CEN.step(); EN.step() end))

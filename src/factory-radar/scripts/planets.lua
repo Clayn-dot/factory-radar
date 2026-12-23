@@ -429,7 +429,7 @@ function M.snapshot_all()
   end
 end
 
--- the list of packs changed in 1.0.13 / 1.1.14: old snapshots counted plain items as packs, so packs are counted anew.
+-- the list of packs changed in 1.0.13 / 1.1.13: old snapshots counted plain items as packs, so packs are counted anew.
 -- true when it was done now
 local SCI_RULE = 2
 function M.rebase_science()
