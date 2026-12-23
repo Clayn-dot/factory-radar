@@ -22,7 +22,7 @@ Date: 2026-12-16
       the whole planet at once, which on a big base took tens of milliseconds and showed as a periodic hitch.
     - Source counts now always include qualities (on big planets too), so the maximum power is more exact.
 ---------------------------------------------------------------------------------------------------
-Version: 1.0.13
+Version: 1.0.14
 Date: 2026-12-23
   Bugfixes:
     - Plain items that some laboratories accept (gears, plates, fish) are no longer announced and counted as science packs.
